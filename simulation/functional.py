@@ -27,7 +27,7 @@ class Space:
 
     def evaluate(self,q):return self.spline(np.asarray(q))
 
-    
+
 
     def monotone_initial(self,c):
         prefix=np.tril(np.ones((self.v,self.v)))
