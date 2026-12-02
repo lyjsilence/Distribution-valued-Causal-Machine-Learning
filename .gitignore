@@ -2,8 +2,4 @@ __pycache__/
 *.py[cod]
 .venv/
 outputs/
-/data/
-/results/
-*.pkl
-*.ckpt
-*.pt
+EXPERIMENTS_STOP_REQUESTED.json

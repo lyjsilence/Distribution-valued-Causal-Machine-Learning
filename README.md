@@ -10,25 +10,41 @@ Use Python 3.8 to 3.11 and run the commands from the repository root.
 python -m pip install -r requirements.txt
 ```
 
-Training uses CUDA when available. Use `--device cpu` to train on the CPU.
+Training uses CUDA. Use `--device cpu` to train on the CPU.
 
 ## Repository structure
 
 | File | Purpose |
 | --- | --- |
-| `replicate.py` | Generate data, run replications, and aggregate results |
-| `simulation/data.py` | Synthetic data and true quantile curves |
-| `simulation/estimation.py` | Nuisance training, cross-fitted estimation, and diagnostics |
+| `replicate.py` | Reproduce Table 1–5 and Figure 3 |
+| `simulation/data.py` | Synthetic data, treatment assignment, and fixed quantile grids |
 | `simulation/models.py`, `simulation/batchnorm.py` | NFR and CNF architectures |
-| `reference/simulation_runs.npz` | Archived simulation estimates |
+| `simulation/training.py`, `simulation/functional.py`, `simulation/gps.py` | Nuisance training and statistical alternatives |
+| `simulation/estimation.py`, `simulation/run.py` | Cross-fitted causal estimation and policy evaluation |
+| `simulation/oracle.py` | Gaussian-convolved references and oracle reconstruction |
+| `simulation/report.py` | Tables, Monte Carlo SEs, paired intervals, and Figure 3 |
+| `reference/` | Archived replication results, oracle functions, and the fixed cost grid |
 
-## 1. Generate data
+## 1. Reproduce the tables and figure
 
 ```bash
-python replicate.py --mode generate
+python replicate.py
 ```
 
-The default pool contains 100,000 synthetic units. Each has 10 covariates `X`, a continuous dose `A`, and 100 repeated outcomes `Y`. The estimator sorts each unit's outcomes and evaluates its empirical quantile curve at levels 0.1 to 0.9. The pool is saved to `outputs/simulation_pool.npz`.
+This command aggregates the 100 archived replications and returns **Table 1–5** as CSV and LaTeX files, and **Figure 3** as PNG and PDF files, in `outputs/paper/`. It does not train models.
+
+| Output | Experiment |
+| --- | --- |
+| Table 1 | Outcome regression MISE and propensity density RMSE |
+| Table 2 | Dist-ATE MISE for the 25 nuisance combinations |
+| Table 3 | Dist-DR, Dist-IPW, and Dist-DML under four nuisance specifications |
+| Table 4 | Oracle finite-quantile reconstruction versus fitted Dist-DML |
+| Table 5 | Statistical policy regret under four distributional objectives |
+| Figure 3 | Full Dist-ATE curves for 0.5 versus −0.5 using NFR/CNF |
+
+Figure 3 reports the mean estimate and the pointwise 2.5th–97.5th percentiles across replications. These are empirical variability bands. `paired_policy_differences.csv` gives QTE-based minus Dist-DML regret differences with 95% paired bootstrap intervals (9,999 replication resamples, seed 482017).
+
+![Figure 3. Dist-ATE estimates for 0.5 versus −0.5 using NFR/CNF.](figures/figure3.png)
 
 ## 2. Run the simulations
 
@@ -36,31 +52,25 @@ The default pool contains 100,000 synthetic units. Each has 10 covariates `X`, a
 python replicate.py --mode train
 ```
 
-The command generates or reuses the pool, draws a fixed sample of 50,000 units, and fits 100 replications. Each replication estimates the curves at doses -0.5, 0, and 0.5 using two folds. Both `--data-seed` and `--seed` default to 1.
+The command generates 100 independent samples with 50,000 individuals, 10 covariates, and 100 repeated outcomes per individual. Seeds are `921000 + replication`. It uses the modified-mixture treatment assignment and interventions −0.5, 0, and 0.5. Existing files in `outputs/models/` are reused; only missing models or replications are fitted.
 
 | Setting | Default |
 | --- | --- |
-| Outcome regression | NFR with two 64-unit ReLU layers and cubic spline output, 200 epochs |
-| Propensity density | CNF with one ODE block of width 32, a conditional Gaussian base, and the Dormand-Prince solver, up to 50 epochs |
-| Kernel and bandwidth | Epanechnikov kernel, with bandwidth selected separately by fold and dose using the estimated squared bias and variance |
-| Optimization | Adam with learning rate 0.003 and batch size 128. The estimated density is floored at 0.01. |
+| Cross-fitting | Two folds at the individual level, with equal training and scoring halves |
+| NFR | Ordered cubic B-spline coefficients, exact integrated empirical-function loss; basis sizes 5, 9, 15, 25 and learning rates 0.003, 0.001 |
+| CNF | Conditional Gaussian base, gated scalar ODE, width 32 and four Runge–Kutta steps |
+| Optimization | Adam, batch size 128, weight decay 0.001; learning rate halved every 32 epochs with a floor at one tenth of the initial rate |
+| Model selection | Inner validation within each outer training half; best NFR validation checkpoint retained; CNF refitted for the selected epochs |
+| Kernel and bandwidth | Epanechnikov; outer-training dose SD times training size to the power −1/5; density floor 0.01 |
 
-The following command runs a short example on the CPU.
+Table 4 adds only Dispersion, Upper-tail, and Lower-tail outcomes. Its finite grids use true means and quantiles with linear interpolation, constant tails, and the existing mean calibration. Lower-tail NFR is fitted separately. Table 5 uses the original DGP and a cross-fitted causal CDF regression with the same folds, CNF densities, and bandwidths; the estimated CDF is clipped, projected to monotonicity, and numerically inverted.
 
-```bash
-python replicate.py --mode train --device cpu --sample-size 1000 --reps 1 --epochs-dr 1 --epochs-cnf 1 --output outputs/example
-```
+The Gaussian-convolved oracle functions and 124 absolute cost pairs in `reference/` are fixed inputs for the reported simulations. They are reused when retraining; costs and policy objectives are not recalibrated. Table 5 regrets and their Monte Carlo SEs are multiplied by 10,000. Means and SEs in every table are computed from replication-level results. Retraining may differ numerically across hardware and random minibatch execution; the archived results reproduce the reported entries.
 
-Each `run_*/diagnostics.csv` reports bandwidth, propensity density, density flooring, effective sample size, and weight concentration by fold and dose. Fold logs report training and scoring losses. To check sensitivity, rerun with `--bandwidth-multiplier 0.5` or `--observations 50`, reuse the same pool with `--pool`, and choose a separate output folder.
-
-## 3. Aggregate results
+For a shorter run, use `--reps 1 --output outputs/example`. To check saved models without retraining, use:
 
 ```bash
-python replicate.py
+python replicate.py --mode check --cache outputs/models --device cpu
 ```
 
-This command aggregates the 100 archived replications and returns **Table 1** as `table1.csv` and **Figure 3** as `figure3.png` and `figure3.pdf` in `outputs/archive/`. Table 1 uses the per-quantile absolute error of the across-run mean. The default output and the image below use the original manuscript figure.
-
-`--mode train` aggregates the new results in `outputs/trained/`. To aggregate a saved run file separately, use `python replicate.py --mode aggregate --runs PATH`. This also allows Figure 3 to be redrawn directly from `reference/simulation_runs.npz` using the manuscript plotting settings.
-
-![Figure 3. Ground and estimated quantile functions at dose zero for Dist-DR, Dist-IPW, and Dist-DML.](figures/figure3.png)
+This checks the first and last saved replications on a small set of inputs, then regenerates the tables and figure from the archived results.

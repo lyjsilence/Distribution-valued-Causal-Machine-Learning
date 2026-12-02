@@ -1,192 +1,95 @@
 import numpy as np
-import pandas as pd
-import torch
-from contextlib import redirect_stdout
-from types import SimpleNamespace
-from scipy.optimize import minimize
-from sklearn.model_selection import KFold
-from torch import nn
-from torch.optim import Adam
-from torch.optim.lr_scheduler import ReduceLROnPlateau
-from torch.utils.data import DataLoader, TensorDataset
-
+from scipy.linalg import cho_factor,cho_solve
+from sklearn.isotonic import isotonic_regression
 from .data import DOSES
-from .models import Flow_IPW, NFR
-
-# Kernel and bandwidth
-def kernel(h, dose, observed):
-    u = (observed - dose) / h
-    value = 3 / 4 * (1 - u**2) * (np.abs(u) <= 1)
-    return (1 / h) * value
+from .functional import space,design
+from .training import hidden_features
+from .oracle import cdf_scores
 
 
-def select(a, dose, p, q):
-    pilot = np.std(a) * len(a)**(-0.2)
-    observed = a[:, None]
-
-    def objective(params):
-        h = params[0]
-        if h <= 0:
-            return np.inf
-        b = 2 * h
-        nominal = kernel(h, dose, observed)
-        wider = kernel(b, dose, observed)
-        loss = 0
-        for curve in q.T:
-            y = curve[:, None]
-            v_h = nominal * y / p
-            v_b = wider * y / p
-            bias = np.mean(v_b - v_h, axis=0) / (0.75 * b**2)
-            loss += v_h.var() / len(a) + bias**2 * h**4
-        return (loss + params[1]).item()
-
-    h = minimize(objective, (pilot, 0), method="SLSQP",
-                 bounds=((0, None), (0, 0))).x[0]
-    return h if np.isfinite(h) and h > 0 else pilot
-
-# Nuisance estimation
-def train_regression(model, train, validation, evaluation, device, config, checkpoint):
-    optimizer = Adam(model.parameters(), lr=config.lr, weight_decay=0.001)
-    scheduler = ReduceLROnPlateau(optimizer, factor=0.5, patience=10, min_lr=1e-4)
-    mae = nn.L1Loss()
-    saved = False
-    for epoch in range(1, config.epochs_dr + 1):
-        model.train()
-        train_loss = []
-        for x, y in train:
-            x = x.to(device=device, dtype=torch.float32)
-            y = y.to(device=device, dtype=torch.float32)
-            loss = mae(model(x), y)
-            train_loss.append(loss.item())
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-        model.eval()
-        with torch.no_grad():
-            x, y = next(iter(validation))
-            x = x.to(device=device, dtype=torch.float32)
-            y = y.to(device=device, dtype=torch.float32)
-            loss = mae(model(x), y).item()
-        print(f"Epoch {epoch} | train MAE={np.mean(train_loss):.6f} | validation MAE={loss:.6f}")
-        if np.isfinite(loss):
-            torch.save(model.state_dict(), checkpoint)
-            saved = True
-        scheduler.step(loss)
-    if not saved:
-        raise RuntimeError("The outcome regression produced no finite validation checkpoints.")
-    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
-    with torch.no_grad():
-        curves = [model(next(iter(loader))[0].to(device=device, dtype=torch.float32)).cpu().numpy()
-                  for loader in evaluation]
-    torch.cuda.empty_cache()
-    return curves
+def kernel(h,a,observed):
+    value=(observed-a)/h
+    return .75*np.maximum(0,1-value**2)/h
 
 
-def train_density(model, train, validation, evaluation, device, config, checkpoint):
-    optimizer = Adam(model.parameters(), lr=config.lr, weight_decay=0.001)
-    scheduler = ReduceLROnPlateau(optimizer, factor=0.5, patience=10, min_lr=1e-4)
-    best_training = np.inf
-    stalled = 0
-    saved = False
-    for epoch in range(1, config.epochs_cnf + 1):
-        model.train()
-        train_loss = []
-        for z in train:
-            optimizer.zero_grad()
-            z = z.to(device=device, dtype=torch.float32)
-            nll, penalty = model(z[:, :-1], z[:, -1])
-            (nll + penalty).backward()
-            optimizer.step()
-            train_loss.append(nll.item())
-        training = np.mean(train_loss)
-        if training < best_training:
-            best_training = training
-            stalled = 0
-        else:
-            stalled += 1
-        if stalled > 20:
-            print("Stopped after 20 epochs without improvement in training NLL.")
-            break
-        model.eval()
-        with torch.no_grad():
-            z = next(iter(validation)).to(device=device, dtype=torch.float32)
-            loss, _ = model(z[:, :-1], z[:, -1])
-            loss = loss.item()
-        print(f"Epoch {epoch} | train NLL={training:.6f} | validation NLL={loss:.6f}")
-        if np.isfinite(loss):
-            torch.save(model.state_dict(), checkpoint)
-            saved = True
-        scheduler.step(loss)
-    if not saved:
-        raise RuntimeError("The density estimator produced no finite validation checkpoints.")
-    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
-    model.eval()
-    predictions = []
-    with torch.no_grad():
-        for loader in evaluation:
-            z = next(iter(loader)).to(device=device, dtype=torch.float32)
-            predictions.append(model(z[:, :-1], z[:, -1], test=True).cpu().numpy())
-    torch.cuda.empty_cache()
-    return predictions
-
-# Cross-fitted estimates
-def unit_quantiles(outcomes, grid):
-    """Convert repeated scalar outcomes to the paper's empirical quantile grid."""
-    grid_index = np.searchsorted(np.linspace(0, 1, outcomes.shape[1]), grid, side="right")
-    return np.sort(outcomes, axis=1)[:, np.minimum(grid_index, outcomes.shape[1] - 1)]
+def weights(z,full,heldout,density):
+    h=z[full,-1].std()*len(full)**(-.2)
+    return np.array([kernel(h,a,z[heldout,-1]) for a in DOSES])/np.maximum(density,.01)
 
 
-def paired_loader(z, q, batch_size, shuffle=False):
-    return DataLoader(TensorDataset(torch.as_tensor(z), torch.as_tensor(q)),
-                      batch_size=batch_size, shuffle=shuffle)
+def functional_scores(coefficients,empirical):
+    m=empirical.shape[1];edges=np.arange(m+1)/m
+    value=np.zeros((4,3))
+    for j,(lo,hi) in enumerate(((0.,1.),(0.,.1),(.9,1.))):
+        step=np.maximum(0,np.minimum(hi,edges[1:])-np.maximum(lo,edges[:-1]))/(hi-lo)
+        value[j]=empirical@step
+        for v,coef in coefficients:
+            anti=space(v,m).spline.antiderivative()
+            value[j]+=coef@(anti(hi)-anti(lo))/(hi-lo)
+    index=np.searchsorted(edges[1:],[.1,.9],side='left').clip(0,m-1)
+    value[3]=empirical[:,index[1]]-empirical[:,index[0]]
+    for v,coef in coefficients:
+        value[3]+=coef@(space(v,m).evaluate([.9])[0]-space(v,m).evaluate([.1])[0])
+    return value
 
 
-def fit(x, a, q, grid, config, out):
-    device = torch.device(config.device)
-    if device.type == "cpu":
-        torch.set_num_threads(min(torch.get_num_threads(), 4))
-    xa = np.column_stack((x, a))
-    scores = np.empty((len(DOSES), 3, len(a), len(grid)))
-    diagnostics = []
-    p_x = x.shape[1]
-    network = SimpleNamespace(num_cov=p_x, input_dim=1, cond_dim=p_x, hidden_dim=config.cnf_width,
-                              rademacher=False, flow_time=1.0, train_T=True, solver="dopri5",
-                              num_blocks=1, batch_norm=True, kinetic_energy=0.1, jacobian_norm2=0.1)
-    for fold, (train, test) in enumerate(KFold(n_splits=config.folds).split(x), start=1):
-        folder = out / f"fold_{fold}"
-        folder.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(folder / "split_indices.npz", train=train, score=test)
-        # Follow the original prediction order to preserve the random stream across folds.
-        counterfactuals = [np.column_stack((x[test], np.full(len(test), d))) for d in DOSES]
-        with (folder / "training.log").open("w", encoding="utf-8") as log, redirect_stdout(log):
-            nfr = NFR(p_x + 1, p_x + 1, t=grid, dim_hidden=config.nfr_widths, device=device).to(device)
-            mean = train_regression(
-                nfr, paired_loader(xa[train], q[train], config.batch_size, shuffle=True),
-                paired_loader(xa[test], q[test], len(test)),
-                [paired_loader(z, q[test], len(test)) for z in counterfactuals],
-                device, config, folder / "nfr.pt")
-            flow = Flow_IPW(network, device=device).to(device)
-            raw_density = train_density(
-                flow, DataLoader(xa[train], batch_size=config.batch_size, shuffle=True),
-                DataLoader(xa[test], batch_size=len(test)),
-                [DataLoader(z, batch_size=len(test)) for z in counterfactuals],
-                device, config, folder / "cnf.pt")
-        for j, (dose, pred, raw) in enumerate(zip(DOSES, mean, raw_density)):
-            density = np.maximum(raw, config.density_floor)
-            h = config.bandwidth_multiplier * select(a[test], dose, density, q[test])
-            w = kernel(h, dose, a[test, None]) / density
-            mass = w.sum()
-            scores[j, 0, test] = pred
-            scores[j, 1, test] = w * q[test]
-            scores[j, 2, test] = pred + w * (q[test] - pred)
-            diagnostics.append([fold, dose, h, len(test), np.count_nonzero(w),
-                                np.quantile(raw, 0.05), np.median(raw),
-                                np.mean(raw < config.density_floor),
-                                mass**2 / np.square(w).sum() if mass else 0,
-                                w.max() / mass if mass else np.nan])
-        print(f"Completed fold {fold}/{config.folds}", flush=True)
-    columns = ["fold", "dose", "bandwidth", "n", "nonzero_weights",
-               "raw_density_p05", "raw_density_median", "fraction_density_floored", "weight_ess",
-               "max_weight_share"]
-    pd.DataFrame(diagnostics, columns=columns).to_csv(out / "diagnostics.csv", index=False)
-    return scores.mean(axis=2)
+def empirical_cdf(y,grid):
+    return np.stack([np.searchsorted(row,grid,side='right') for row in y])/y.shape[1]
+
+
+def fit_cdf(z,y,full,feature_model):
+    features,transform=design(z[full],5)
+    hidden=np.concatenate([hidden_features(feature_model,part) for part in np.array_split(z[full],max(1,len(full)//1024))])
+    features=np.column_stack((features,hidden))
+    center=features.mean(0);scale=features.std(0).clip(.01);center[0]=0;scale[0]=1
+    features=(features-center)/scale
+    grid=np.linspace(-6,8,1401)
+    target=empirical_cdf(y[full],grid)
+    penalty=np.eye(features.shape[1])*10;penalty[0,0]=0
+    coef=cho_solve(cho_factor(features.T@features+penalty),features.T@target)
+    return dict(coefficients=coef,transform=transform,center=center,scale=scale,grid=grid)
+
+
+def cdf_contribution(saved,feature_model,z,y,heldout,ww):
+    grid=saved['grid'];contribution=np.zeros((3,len(grid)))
+    for start in range(0,len(heldout),512):
+        rows=heldout[start:start+512]
+        observed=empirical_cdf(y[rows],grid)
+        for ai,a in enumerate(DOSES):
+            raw=z[rows].copy();raw[:,-1]=a
+            features=design(raw,5,saved['transform'])[0]
+            features=(np.column_stack((features,hidden_features(feature_model,raw)))-saved['center'])/saved['scale']
+            mu=np.clip(features@saved['coefficients'],0,1)
+            contribution[ai]+=(mu+ww[ai,start:start+len(rows),None]*(observed-mu)).sum(0)/len(z)
+    return contribution
+
+
+def project_cdf(raw):
+    result=[]
+    for row in raw:
+        value=np.clip(row,0,1);value[0]=0;value[-1]=1
+        result.append(isotonic_regression(value))
+    return np.array(result)
+
+
+def population_scores(raw,grid):
+    return np.stack([cdf_scores(row,grid) for row in project_cdf(raw)],axis=1)
+
+
+def policies(scores,parameters):
+    t=DOSES+.5;costs=parameters[:,:1]*t+parameters[:,1:]*t*t
+    values=scores[...,None,:]-costs
+    tolerance=1e-10*np.maximum(1,np.max(abs(scores),axis=(-2,-1)))[...,None,None,None]
+    return np.argmax(values>=values.max(-1,keepdims=True)-tolerance,axis=-1)
+
+
+def policy_regret(estimates,truth,parameters):
+    actions=policies(estimates,parameters)
+    t=DOSES+.5;costs=parameters[:,:1]*t+parameters[:,1:]*t*t
+    values=truth[...,None,:]-costs
+    result=np.empty((*truth.shape[:2],2,2,len(parameters)))
+    for objective in range(2):
+        for method in range(2):
+            selected=np.take_along_axis(values[:,:,objective],actions[:,:,method,:,None],axis=-1)[...,0]
+            result[:,:,objective,method]=np.maximum(0,values[:,:,objective].max(-1)-selected)
+    return result,actions
