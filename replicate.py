@@ -67,7 +67,7 @@ def check(cache, device="cpu"):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Reproduce the manuscript simulations."
+        description="Generate archived results or rerun the statistical simulations."
     )
     parser.add_argument(
         "--mode",
@@ -101,9 +101,10 @@ def main():
     elif args.mode == "check":
         check(args.cache, args.device)
     export(data, args.output)
-    size_results = pd.read_csv(reference / "Figure7_replications.csv")
-    bandwidth_results = pd.read_csv(reference / "Figure8_replications.csv")
-    export_sensitivity(size_results, bandwidth_results, args.output)
+    if args.mode in ("archive", "check"):
+        size_results = pd.read_csv(reference / "Figure7_replications.csv")
+        bandwidth_results = pd.read_csv(reference / "Figure8_replications.csv")
+        export_sensitivity(size_results, bandwidth_results, args.output)
 
 
 if __name__ == "__main__":
