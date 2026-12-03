@@ -1,2 +1,6 @@
-index,n1,n2,start1,step1,start2,step2,combinations,means_pass,passes
-1,50,6,0.005,0.03,0.01,0.5,300,True,True
+round,attempt,n1,n2,start1,step1,start2,step2,combinations,passes
+initial_grid,1,50,6,0.005,0.03,0.010,0.5,300,True
+zero_quadratic_origin,1,50,6,0.005,0.03,0.000,0.5,300,False
+zero_quadratic_origin,2,50,6,0.000,0.03,0.000,0.5,300,False
+zero_quadratic_origin,3,50,6,0.010,0.03,0.000,0.5,300,False
+zero_quadratic_origin,4,50,6,0.015,0.03,0.000,0.5,300,True
