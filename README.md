@@ -1,6 +1,6 @@
 # Distribution-valued Causal Machine Learning
 
-Simulation code for *Causal Policy Evaluation with Distribution-valued Outcomes under Continuous Interventions*.
+Simulation code for *Causal Policy Evaluation with Distribution-valued Outcomes under Continuous Interventions*. This repository covers Tables 1-5 and Figure 3.
 
 ## Requirements
 
@@ -10,62 +10,74 @@ Use Python 3.8 to 3.11 and run the commands from the repository root.
 python -m pip install -r requirements.txt
 ```
 
-Training uses CUDA. Use `--device cpu` to train on the CPU.
+Training and oracle calculations use CUDA by default. Add `--device cpu` to use the CPU.
 
 ## Repository structure
 
 | File | Purpose |
 | --- | --- |
-| `replicate.py` | Command-line entry point and saved-model checks |
-| `data.py` | Synthetic samples, treatment assignment, Gaussian-convolved oracle functions, and finite-grid reconstruction |
-| `models.py` | NFR and CNF architectures, including the flow normalization layers |
-| `training.py` | Functional regression, propensity estimators, and neural checkpoint selection |
-| `estimation.py` | Cross-fitted estimation, policy evaluation, and simulation workflows |
-| `report.py` | Tables, Monte Carlo summaries, paired intervals, and Figure 3 |
-| `reference/` | The latest 100-replication results, oracle inputs, and fixed cost grid |
+| `replicate.py` | Training and reporting commands |
+| `data.py` | DGP, treatment assignment, Gaussian-convolved oracle distributions, and finite-grid reconstruction |
+| `models.py` | NFR and CNF architectures |
+| `training.py` | Functional regression, propensity estimators, and checkpoint selection |
+| `estimation.py` | Cross-fitted causal estimation, oracle comparisons, and policy evaluation |
+| `report.py` | Individual table writers, Monte Carlo summaries, paired intervals, and Figure 3 |
+| `cost_grid.csv` | The fixed 124 absolute cost combinations for Table 5 |
 
-## 1. Generate tables and figures from archived results
-
-```bash
-python replicate.py
-```
-
-This command reads the replication-level arrays in `reference/results.npz`, then returns **Tables 1-5** as CSV and LaTeX files, and **Figure 3** as PNG and PDF files, in `outputs/paper/`. It only aggregates saved numerical results and draws figures; it does not load model checkpoints, rerun predictions, or train models. The archived results were calculated using the latest CNF validation checkpoints, without a second CNF refit. Those checkpoints are not included in this repository.
-
-| Output | Experiment |
-| --- | --- |
-| Table 1 | Outcome regression MISE and propensity density RMSE |
-| Table 2 | Dist-ATE MISE for the 25 nuisance combinations |
-| Table 3 | Dist-DR, Dist-IPW, and Dist-DML under four nuisance specifications |
-| Table 4 | Oracle finite-quantile reconstruction versus fitted Dist-DML |
-| Table 5 | Statistical policy regret under four distributional objectives |
-| Figure 3 | Full Dist-ATE curves for 0.5 versus -0.5 using NFR/CNF |
-
-Figure 3 reports the mean estimate and the pointwise 2.5th-97.5th percentiles across replications. These are empirical variability bands. `paired_policy_differences.csv` gives QTE-based minus Dist-DML regret differences with 95% paired bootstrap intervals (9,999 replication resamples, seed 482017).
-
-![Figure 3. Dist-ATE estimates for 0.5 versus -0.5 using NFR/CNF.](figures/figure3.png)
-
-## 2. Rerun the statistical simulations
+## 1. Train and evaluate the models
 
 ```bash
-python replicate.py --mode train --cache outputs/models/fresh
+python replicate.py --mode train
 ```
 
-Use an empty cache directory for a fresh run. This command generates 100 independent samples with 50,000 individuals, 10 covariates, and 100 repeated outcomes per individual, fits the statistical estimators, and recomputes Tables 1-5 and Figure 3. It does not require previously trained checkpoints. Seeds are `921000 + replication`; the modified-mixture treatment assignment and interventions -0.5, 0, and 0.5 are unchanged. Checkpoints and replication results are saved in the specified cache, so repeating the same command resumes completed work.
+This command generates the data, trains the estimators, computes the true distributions from the DGP, and evaluates all five simulation tables and Figure 3. No fitted models, precomputed oracle arrays, or finished numerical results are supplied with the repository.
+
+The default experiment has 100 independent replications, 50,000 individuals, 10 covariates, and 100 repeated observations per individual. Replication seeds are `921000 + replication`. The intervention levels are -0.5, 0, and 0.5, with the modified-mixture treatment assignment. The replication-specific observed treatment mean is held fixed across interventions in the original DGP.
 
 | Setting | Default |
 | --- | --- |
 | Cross-fitting | Two folds at the individual level, with equal training and scoring halves |
-| NFR | Ordered cubic B-spline coefficients, exact integrated empirical-function loss; basis sizes 5, 9, 15, 25 and learning rates 0.003, 0.001 |
+| NFR | Ordered cubic B-spline coefficients, integrated empirical-function loss; basis sizes 5, 9, 15, 25 and learning rates 0.003, 0.001 |
 | CNF | Conditional Gaussian base, gated scalar ODE, width 32 and four Runge-Kutta steps |
 | Optimization | Adam, batch size 128, weight decay 0.001; learning rate halved every 32 epochs with a floor at one tenth of the initial rate |
-| Model selection | Best NFR and CNF checkpoints retained using inner validation within each outer training half; CNF is not refitted |
-| Main-table kernel and bandwidth | Epanechnikov; outer-training dose SD times training size to the power -1/5; density floor 0.01 |
+| Model selection | Inner validation within each outer training half; retain the best NFR and CNF checkpoints without a second neural refit |
+| Kernel and bandwidth | Epanechnikov; outer-training treatment SD times training size to the power -1/5; density floor 0.01 |
 
-Table 4 adds only Dispersion, Upper-tail, and Lower-tail outcomes. Its finite grids use true means and quantiles with linear interpolation, constant tails, and mean calibration. Lower-tail NFR is fitted separately. Table 5 uses the original DGP and a cross-fitted causal CDF regression with the same folds, CNF densities, and bandwidths; the estimated CDF is clipped, projected to monotonicity, and numerically inverted.
+Oracle quantiles include the Gaussian noise convolution. Conditional distributions integrate over 16,384 latent uniform nodes and are numerically inverted; they are not approximated by the 100 observed outcomes. Main accuracy calculations use a composite order-8 Gauss-Legendre rule over the full quantile domain. Table 4 computes its oracle means, selected quantiles, reconstructions, and errors from these distributions. Table 5 separately averages individual quantiles and inverts the population CDF, then evaluates both recommendations under each common true objective. The two true mean objectives use their shared analytic mean.
 
-The Gaussian-convolved oracle functions, finite-grid oracle errors, and 124 absolute cost pairs in `reference/` are supplied as fixed inputs. The training command recomputes statistical estimates and their errors against these oracle inputs; it does not regenerate every oracle calculation. Costs and policy objectives are not recalibrated. Table 5 regrets and their Monte Carlo SEs are multiplied by 10,000. Means and SEs in every table are computed from replication-level results.
+Models and replication-level estimates, truths, and losses are saved under `outputs/simulation/`. Tables and figures are written to `outputs/paper/`. These files are generated by your run and are ignored by Git. Completed models and replications are reused when the command is repeated. For an independent rerun, choose an empty cache with `--cache outputs/new_run`.
 
-A fresh full training run is computationally expensive. For a shorter run, add `--reps 2 --output outputs/example` to a training command.
+To run only two replications:
 
-The public repository contains source code and numerical result archives, not the original fitted models. Therefore, it supports rebuilding the published tables and figures from results, or rerunning estimation by training new models. It does not support checking the original model predictions without retraining. The local `--mode check` workflow requires the original checkpoints and matching replication files; it cannot run from a fresh clone alone.
+```bash
+python replicate.py --mode train --reps 2 --cache outputs/two_replications --output outputs/two_replication_tables
+```
+
+The full experiment requires substantial training and numerical integration. The replication count controls the number of independent runs; the sample size and DGP remain unchanged.
+
+## 2. Generate each table and figure
+
+After training, the following commands summarize the replication files produced by your own run. They do not train additional models. The default cache and replication count must match the training command; pass the same `--cache` and `--reps` when using a different run.
+
+| Output | Command | Calculation |
+| --- | --- | --- |
+| Table 1 | `python replicate.py --mode report --target table1` | Held-out full-domain outcome MISE and propensity density RMSE for five estimators each |
+| Table 2 | `python replicate.py --mode report --target table2` | Contrast-averaged Dist-ATE MISE for all 25 outcome/GPS combinations |
+| Table 3 | `python replicate.py --mode report --target table3` | Dist-DR, Dist-IPW, and Dist-DML errors under four nuisance specifications |
+| Table 4 | `python replicate.py --mode report --target table4` | Oracle finite-grid reconstruction errors and trained Dist-DML errors for Dispersion, Upper-tail, and Lower-tail DGPs |
+| Table 5 | `python replicate.py --mode report --target table5` | Regret under four distributional objectives, evaluated using the same 124 fixed costs and both true policy objectives |
+| Figure 3 | `python replicate.py --mode report --target figure3` | Full Dist-ATE curves for 0.5 versus -0.5 using NFR/CNF |
+
+To write all outputs together:
+
+```bash
+python replicate.py --mode report
+```
+
+Each table is saved as CSV and LaTeX. Table 1 scales outcome MISE by 1,000; Tables 2 and 3 scale MISE by 10,000; Table 4 reports pooled functional RMSE and its delta-method MC SE; Table 5 scales both regret and MC SE by 10,000. All summaries use replication-level losses over the same three intervention contrasts.
+
+Table 4 uses oracle means and quantiles with linear interpolation, constant-tail extrapolation, and mean calibration. The Lower-tail perturbation is the approved negative reflection of Upper-tail. Its NFR is trained separately; CNF is shared because the treatment mechanism is unchanged. Table 5 uses a cross-fitted causal CDF regression with the same partitions, CNF densities, and bandwidths. Its CDF is clipped, projected to monotonicity, and numerically inverted. Policy costs are read from `cost_grid.csv` and are never recalibrated by this code.
+
+Table 5 also writes `policy_replications.csv` and `paired_policy_differences.csv`. The latter reports QTE-based minus Dist-DML regret differences with 95% paired bootstrap intervals (9,999 replication resamples, seed 482017). Figure 3 shows the mean estimate and pointwise 2.5th-97.5th percentiles across replications; these are empirical variability bands.
+
+![Figure 3. Dist-ATE estimates for 0.5 versus -0.5 using NFR/CNF.](figures/figure3.png)
