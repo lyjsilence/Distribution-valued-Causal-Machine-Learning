@@ -1,0 +1,2 @@
+index,n1,n2,start1,step1,start2,step2,combinations,means_pass,passes
+1,50,6,0.005,0.03,0.01,0.5,300,True,True

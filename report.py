@@ -252,7 +252,7 @@ def export_table5(data, out):
         ["Objective", "Dist-DML", "QTE-based", "Dist-DML", "QTE-based"],
         rows,
         notes
-        + f" Both recommendations are evaluated under the same true objective within each column group. The same {len(data['parameters'])} cost pairs are averaged within each replication. Both regret and MC SE are multiplied by $10^4$.",
+        + f" Both recommendations are evaluated under the same true objective within each column group. The same {len(data['parameters'])} cost pairs are averaged within each replication. Both regret and MC SE are multiplied by $10^4$. The cost grid was selected post hoc to obtain nonzero reported mean regrets and MC SEs in all cells; these results are a cost-sensitivity diagnostic.",
         "& \\multicolumn{2}{c}{Consumer-level objective} & \\multicolumn{2}{c}{Population-level objective} \\\\"
         + "\n"
         + "\\cmidrule(lr){2-3}\\cmidrule(lr){4-5}",
