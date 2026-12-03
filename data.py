@@ -78,20 +78,6 @@ def sample(rep, n=50000, m=100):
     return (np.column_stack((x, a)), u, mixture_quantile(outcome_weights(x), u), noise)
 
 
-def inputs(rep, n=50000):
-    """Regenerate covariates and assigned treatments without generating repeated outcomes."""
-    streams = [
-        np.random.default_rng(s) for s in np.random.SeedSequence(921000 + rep).spawn(5)
-    ]
-    x = streams[0].normal(size=(n, 10)) + MEANS
-    innovation = streams[1].normal(size=n)
-    component = streams[2].random(n) < 0.2
-    a = 0.1 * x.sum(1) + np.logaddexp(0, 0.05 * x.sum(1)) * (
-        np.sqrt(7 / 16) * innovation + np.where(component, 1.5, -0.375)
-    )
-    return np.column_stack((x, a))
-
-
 def outcome(sample_data, u, base, noise, case="original"):
     """Construct sorted individual outcomes under the requested DGP."""
     a = sample_data[:, -1]
@@ -139,8 +125,47 @@ def quadrature(order=8):
     return (q, weights)
 
 
-def conditional_reference(x, mean_a, q, case="original", device="cuda"):
-    """Invert the conditional CDF after Gaussian convolution for every individual and intervention."""
+def noise_convolution(mass, dy, low=0.0):
+    """Convolve probability masses with Gaussian noise of standard deviation 0.05."""
+    radius = int(np.ceil(0.45 / dy))
+    k = np.arange(-radius, radius + 1)
+    noise = ndtr((k + 0.5) * dy / 0.05) - ndtr((k - 0.5) * dy / 0.05)
+    noise /= noise.sum()
+    length = mass.shape[-1] + len(noise) - 1
+    fft_length = 1 << (length - 1).bit_length()
+    spectrum = torch.fft.rfft(
+        torch.tensor(noise, dtype=torch.float64, device=mass.device), n=fft_length
+    )
+    observed = torch.fft.irfft(
+        torch.fft.rfft(mass, n=fft_length) * spectrum, n=fft_length
+    )[..., :length].clamp(min=0)
+    cdf = (observed / observed.sum(-1, keepdim=True)).cumsum(-1).contiguous()
+    grid = (
+        low
+        + (torch.arange(length, dtype=torch.float64, device=mass.device) - radius + 0.5)
+        * dy
+    )
+    return cdf, grid
+
+
+def conditional_quantiles(cdf, grid, q):
+    """Invert a batch of conditional CDFs on the open quantile domain."""
+    points = (
+        torch.tensor(q, dtype=torch.float64, device=cdf.device)
+        .expand(len(cdf), -1)
+        .contiguous()
+    )
+    index = torch.searchsorted(cdf, points).clamp(1, len(grid) - 1)
+    lo = torch.gather(cdf, 1, index - 1)
+    hi = torch.gather(cdf, 1, index)
+    fraction = torch.where(hi > lo, (points - lo) / (hi - lo), torch.zeros_like(lo))
+    return grid[index - 1] + fraction * (grid[index] - grid[index - 1])
+
+
+def conditional_distributions(
+    x, mean_a, case="original", device="cuda", resolution=None
+):
+    """Yield each intervention's CDF, grid, location shift, and latent quadrature values."""
     table = beta_table()
     u = (np.arange(16384) + 0.5) / 16384
     latent = torch.tensor(
@@ -148,14 +173,13 @@ def conditional_reference(x, mean_a, q, case="original", device="cuda"):
     ) @ torch.tensor(
         (table[:, :-1] + table[:, 1:]) / 2, dtype=torch.float64, device=device
     )
-    curves = []
+    resolution = resolution or (4096 if case == "original" else 8192)
     for a in DOSES:
         lam = np.logaddexp(0, a)
         if case == "original":
             width = mean_a + np.exp(a)
             low = 0
             values = width * latent
-            resolution = 4096
         else:
             values = latent + lam * torch.tensor(
                 perturbation(case, u), dtype=torch.float64, device=device
@@ -169,7 +193,6 @@ def conditional_reference(x, mean_a, q, case="original", device="cuda"):
             else:
                 low = -lam * np.sqrt(12)
                 width = 1 + lam * np.sqrt(12)
-            resolution = 8192
         position = ((values - low) / width * resolution).clamp(0, resolution)
         index = position.long()
         fraction = position - index
@@ -177,37 +200,98 @@ def conditional_reference(x, mean_a, q, case="original", device="cuda"):
         mass.scatter_add_(1, index, 1 - fraction)
         mass.scatter_add_(1, (index + 1).clamp(max=resolution), fraction)
         mass /= position.shape[1]
-        dy = width / resolution
-        radius = int(np.ceil(0.45 / dy))
-        k = np.arange(-radius, radius + 1)
-        noise = ndtr((k + 0.5) * dy / 0.05) - ndtr((k - 0.5) * dy / 0.05)
-        noise /= noise.sum()
-        length = mass.shape[1] + len(noise) - 1
-        fft_length = 1 << (length - 1).bit_length()
-        spectrum = torch.fft.rfft(
-            torch.tensor(noise, dtype=torch.float64, device=device), n=fft_length
+        cdf, grid = noise_convolution(mass, width / resolution, low)
+        shift = torch.tensor(
+            0.15 * a * interaction(x), dtype=torch.float64, device=device
         )
-        observed = torch.fft.irfft(
-            torch.fft.rfft(mass, n=fft_length) * spectrum, n=fft_length
-        )[:, :length].clamp(min=0)
-        cdf = (observed / observed.sum(1, keepdim=True)).cumsum(1).contiguous()
-        grid = (
-            low
-            + (torch.arange(length, dtype=torch.float64, device=device) - radius + 0.5)
-            * dy
-        )
-        points = (
-            torch.tensor(q, dtype=torch.float64, device=device)
-            .expand(len(x), -1)
-            .contiguous()
-        )
-        idx = torch.searchsorted(cdf, points).clamp(1, length - 1)
-        lo = torch.gather(cdf, 1, idx - 1)
-        hi = torch.gather(cdf, 1, idx)
-        fraction = torch.where(hi > lo, (points - lo) / (hi - lo), torch.zeros_like(lo))
-        value = grid[idx - 1] + fraction * (grid[idx] - grid[idx - 1])
-        curves.append(value.cpu().numpy() + 0.15 * a * interaction(x)[:, None])
+        yield cdf, grid, shift, values
+
+
+def conditional_reference(x, mean_a, q, case="original", device="cuda"):
+    """Calculate true conditional quantiles, including the additive Gaussian noise."""
+    curves = []
+    for cdf, grid, shift, _ in conditional_distributions(x, mean_a, case, device):
+        value = conditional_quantiles(cdf, grid, q) + shift[:, None]
+        curves.append(value.cpu().numpy())
     return np.array(curves)
+
+
+def grid_reference(sample_data, case, device="cuda"):
+    """Generate Table 4's oracle curves, means, and selected quantiles from the DGP."""
+    q, weights = quadrature()
+    evaluation = np.r_[q, np.concatenate(GRIDS)]
+    truth = np.zeros((3, len(evaluation)))
+    n = len(sample_data)
+    for start in range(0, n, 64):
+        curves = conditional_reference(
+            sample_data[start : start + 64, :10],
+            sample_data[:, -1].mean(),
+            evaluation,
+            case,
+            device,
+        )
+        truth += curves.sum(1) / n
+    perturbation_mean = 0.0 if case == "dispersion" else np.sqrt(12) / 8
+    if case == "lower_tail":
+        perturbation_mean *= -1
+    means = (
+        0.5
+        + np.logaddexp(0, DOSES) * perturbation_mean
+        + 0.15 * DOSES * interaction(sample_data[:, :10]).mean()
+    )
+    return dict(
+        truth=truth[:, : len(q)],
+        points=truth[:, len(q) :].reshape(3, 3, 5),
+        means=means,
+        quantiles=q,
+        weights=weights,
+    )
+
+
+def policy_reference(sample_data, device="cuda"):
+    """Compute the two true policy objectives independently from the original DGP."""
+    q, weights = quadrature()
+    evaluation = np.r_[q, 0.1, 0.9]
+    theta = np.zeros((3, len(evaluation)))
+    n = len(sample_data)
+    mean_a = sample_data[:, -1].mean()
+    scales = mean_a + np.exp(DOSES)
+    shifts = 0.15 * DOSES[:, None] * interaction(sample_data[:, :10])
+    dy = 0.00025
+    low = np.floor(shifts.min() / dy) * dy - 2 * dy
+    high = np.ceil((scales[:, None] + shifts).max() / dy) * dy + 2 * dy
+    length = int(round((high - low) / dy)) + 1
+    population_mass = torch.zeros((3, length), dtype=torch.float64, device=device)
+    for start in range(0, n, 64):
+        distributions = conditional_distributions(
+            sample_data[start : start + 64, :10], mean_a, device=device, resolution=8192
+        )
+        for ai, (cdf, grid, shift, latent) in enumerate(distributions):
+            curve = conditional_quantiles(cdf, grid, evaluation) + shift[:, None]
+            theta[ai] += curve.sum(0).cpu().numpy() / n
+            position = (latent + shift[:, None] - low) / dy
+            index = position.long()
+            fraction = position - index
+            population_mass[ai].scatter_add_(
+                0, index.flatten(), (1 - fraction).flatten() / (latent.shape[1] * n)
+            )
+            population_mass[ai].scatter_add_(
+                0, (index + 1).flatten(), fraction.flatten() / (latent.shape[1] * n)
+            )
+    cdf, grid = noise_convolution(population_mass, dy, low)
+    grid = grid.cpu().numpy()
+    cdf = cdf.cpu().numpy()
+    population_grid = np.arange(-12000, 16001) * 0.0005
+    scores = np.empty((4, 2, 3))
+    common_mean = 0.5 * scales + 0.15 * DOSES * interaction(sample_data[:, :10]).mean()
+    scores[0] = common_mean
+    scores[1, 0] = theta[:, : len(q)] @ (weights * (q < 0.1) * 10)
+    scores[2, 0] = theta[:, : len(q)] @ (weights * (q > 0.9) * 10)
+    scores[3, 0] = theta[:, -1] - theta[:, -2]
+    for ai in range(3):
+        population_cdf = np.interp(population_grid, grid, cdf[ai], left=0, right=1)
+        scores[1:, 1, ai] = cdf_scores(population_cdf, population_grid)[1:]
+    return scores
 
 
 def reconstruct(points, knots, mean, q):

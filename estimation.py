@@ -11,12 +11,16 @@ import torch
 from data import (
     CONTRASTS,
     DOSES,
+    GRIDS,
     cdf_scores,
     conditional_reference,
     density,
     folds,
+    grid_reference,
     outcome,
+    policy_reference,
     quadrature,
+    reconstruct,
     sample,
 )
 from training import (
@@ -351,42 +355,59 @@ def fit_grid(rep, sample_data, outcomes, case, cache, reference, device):
     return estimate
 
 
-def train(reference, grid_reference, cache, reps=100, device="cuda"):
-    """Reuse completed replications and fit only missing models for Tables 1--5."""
+def train(cache, reps=100, device="cuda"):
+    """Generate data and oracle truths, fit estimators, and save replication-level errors."""
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)
     cases = ("dispersion", "upper_tail", "lower_tail")
-    results = []
     for rep in range(reps):
         file = cache / f"r{rep:03d}.npz"
         if file.exists():
-            with np.load(file) as f:
-                results.append({k: f[k] for k in f.files})
             continue
+        print("Starting replication", rep + 1, "of", reps, flush=True)
         sample_data, u, base, noise = sample(rep)
         result = fit_original(
             rep, sample_data, outcome(sample_data, u, base, noise), cache, device
         )
-        gridloss = reference["grid_loss"][rep].copy()
+        result["policy_truth"] = policy_reference(sample_data, device)
+        gridloss = np.empty((3, 4))
         for ci, case in enumerate(cases):
+            print("Evaluating", case, "for replication", rep + 1, flush=True)
+            reference = grid_reference(sample_data, case, device)
+            for method, knots in enumerate(GRIDS):
+                reconstructed = reconstruct(
+                    reference["points"][:, method],
+                    knots,
+                    reference["means"],
+                    reference["quantiles"],
+                )
+                gridloss[ci, method] = pooled_loss(
+                    reconstructed, reference["truth"], reference["weights"]
+                )
             estimate = fit_grid(
                 rep,
                 sample_data,
                 outcome(sample_data, u, base, noise, case),
                 case,
                 cache,
-                grid_reference,
+                reference,
                 device,
             )
             gridloss[ci, 3] = pooled_loss(
-                estimate, grid_reference["truth"][rep, ci], grid_reference["weights"]
+                estimate, reference["truth"], reference["weights"]
             )
         result["grid_loss"] = gridloss
         np.savez_compressed(file, **result)
-        results.append(result)
         print("Replication", rep + 1, "of", reps, flush=True)
-    output = {k: np.stack([r[k] for r in results]) for k in results[0]}
-    for key in ("quantiles", "weights", "parameters"):
-        output[key] = reference[key]
-    output["policy_truth"] = reference["policy_truth"][:reps]
+
+
+def load_results(cache, reps, parameters):
+    """Read results created by the local training run, without fitting any models."""
+    results = []
+    for rep in range(reps):
+        with np.load(Path(cache) / f"r{rep:03d}.npz") as saved:
+            results.append(dict(saved))
+    output = {key: np.stack([result[key] for result in results]) for key in results[0]}
+    output["quantiles"], output["weights"] = quadrature()
+    output["parameters"] = parameters
     return output

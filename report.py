@@ -118,9 +118,7 @@ def figure3(data, out):
     ).to_csv(out / "figure3.csv", index=False)
 
 
-def export(data, out):
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
+def export_table1(data, out):
     n = len(data["outcome_loss"])
     notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
     om, os = summarize(data["outcome_loss"] * 1000)
@@ -150,6 +148,11 @@ def export(data, out):
         notes,
         "\\multicolumn{6}{c}{Panel A: Outcome regression} \\\\",
     )
+
+
+def export_table2(data, out):
+    n = len(data["outcome_loss"])
+    notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
     mean, se = summarize(data["crossed_loss"] * 10000)
     rows = [
         [name] + [entry(mean[i, j], se[i, j], se_decimals=5) for j in range(5)]
@@ -170,6 +173,11 @@ def export(data, out):
             for j, gname in enumerate(GPS)
         ]
     ).to_csv(out / "table2.csv", index=False)
+
+
+def export_table3(data, out):
+    n = len(data["outcome_loss"])
+    notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
     mean, se = summarize(data["framework_loss"] * 10000)
     settings = (
         ("NFR", "CNF"),
@@ -203,6 +211,11 @@ def export(data, out):
             for j, method in enumerate(("Dist-DR", "Dist-IPW", "Dist-DML"))
         ]
     ).to_csv(out / "table3.csv", index=False)
+
+
+def export_table4(data, out):
+    n = len(data["outcome_loss"])
+    notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
     ise = data["grid_loss"]
     mean = np.sqrt(ise.mean(0))
     se = ise.std(0, ddof=1) / (2 * np.sqrt(n) * mean)
@@ -228,6 +241,11 @@ def export(data, out):
             )
         ]
     ).to_csv(out / "table4.csv", index=False)
+
+
+def export_table5(data, out):
+    n = len(data["outcome_loss"])
+    notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
     regret, actions = policy_regret(
         data["policy_estimates"], data["policy_truth"], data["parameters"]
     )
@@ -300,5 +318,22 @@ def export(data, out):
             for m, method in enumerate(("Dist-DML", "QTE-based"))
         ]
     ).to_csv(out / "policy_replications.csv", index=False)
-    figure3(data, out)
-    print("Saved Table 1-5 and Figure 3 to", out)
+
+
+def export(data, out, target="all"):
+    """Write the requested manuscript output from locally computed replication results."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    tables = {
+        "table1": export_table1,
+        "table2": export_table2,
+        "table3": export_table3,
+        "table4": export_table4,
+        "table5": export_table5,
+    }
+    for name, write in tables.items():
+        if target in ("all", name):
+            write(data, out)
+    if target in ("all", "figure3"):
+        figure3(data, out)
+    print("Saved", "Tables 1-5 and Figure 3" if target == "all" else target, "to", out)
