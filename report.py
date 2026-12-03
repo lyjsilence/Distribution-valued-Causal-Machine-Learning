@@ -74,7 +74,6 @@ def figure3(data, out):
             "xtick.labelsize": 13,
             "ytick.labelsize": 13,
             "legend.fontsize": 11,
-            "pdf.fonttype": 42,
         }
     )
     fig, axes = plt.subplots(
@@ -102,8 +101,9 @@ def figure3(data, out):
         ax.grid(alpha=0.18)
     axes[0].set_ylabel("Distributional treatment effect")
     axes[0].legend(loc="best", frameon=False)
-    for ext in ("pdf", "png"):
-        fig.savefig(out / f"figure3.{ext}", dpi=300, bbox_inches="tight")
+    fig.savefig(
+        out / "figure3.png", dpi=300, bbox_inches="tight", metadata={"Title": "Figure 3"}
+    )
     plt.close(fig)
     pd.DataFrame(
         dict(
@@ -263,7 +263,7 @@ def export_table5(data, out):
         ["Objective", "Dist-DML", "QTE-based", "Dist-DML", "QTE-based"],
         rows,
         notes
-        + " Both recommendations are evaluated under the same true objective within each column group. The identical fixed 124 costs are averaged within each replication. Both regret and MC SE are multiplied by $10^4$.",
+        + f" Both recommendations are evaluated under the same true objective within each column group. The same {len(data['parameters'])} cost pairs are averaged within each replication. Both regret and MC SE are multiplied by $10^4$.",
         "& \\multicolumn{2}{c}{Consumer-level objective} & \\multicolumn{2}{c}{Population-level objective} \\\\"
         + "\n"
         + "\\cmidrule(lr){2-3}\\cmidrule(lr){4-5}",

@@ -1,4 +1,4 @@
-"Functional regression, propensity models, and validation-selected neural checkpoints."
+"Outcome regression, generalized propensity estimation, and model selection."
 
 from copy import deepcopy
 from functools import lru_cache

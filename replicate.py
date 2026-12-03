@@ -3,11 +3,10 @@
 import argparse
 from pathlib import Path
 
-import numpy as np
 import torch
 
 from data import generate
-from estimation import load_results, run
+from estimation import cost_grid, load_results, run
 from report import export
 
 ROOT = Path(__file__).resolve().parent
@@ -35,10 +34,7 @@ def main():
     elif args.mode == "run":
         run(args.data_dir, args.cache, args.reps, args.device)
     else:
-        parameters = np.loadtxt(
-            ROOT / "cost_grid.csv", delimiter=",", skiprows=1, usecols=(1, 2)
-        )
-        data = load_results(args.cache, args.reps, parameters)
+        data = load_results(args.cache, args.reps, cost_grid())
         export(data, args.output, args.target)
 
 

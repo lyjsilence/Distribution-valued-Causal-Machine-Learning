@@ -1,4 +1,4 @@
-"NFR quantile-function networks and conditional normalizing flows."
+"Neural models for conditional quantile functions and treatment densities."
 
 import numpy as np
 from scipy.interpolate import BSpline

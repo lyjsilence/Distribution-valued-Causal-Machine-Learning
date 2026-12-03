@@ -142,6 +142,12 @@ def population_scores(raw, grid):
     return np.stack([cdf_scores(row, grid) for row in project_cdf(raw)], axis=1)
 
 
+def cost_grid():
+    c1 = np.arange(10) * 0.2
+    c2 = np.arange(10) * 0.3
+    return np.array([(linear, quadratic) for quadratic in c2 for linear in c1])
+
+
 def policies(scores, parameters):
     """Select the lowest intervention among numerical ties in net policy value."""
     t = DOSES + 0.5

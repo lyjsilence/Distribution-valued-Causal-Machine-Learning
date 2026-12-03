@@ -1,4 +1,4 @@
-"Synthetic samples, treatment assignment, and noise-convolved oracle functions."
+"Simulation samples and oracle distributions under continuous interventions."
 
 from functools import lru_cache
 from pathlib import Path
