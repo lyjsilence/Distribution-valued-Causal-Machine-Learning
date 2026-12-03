@@ -4,11 +4,10 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import torch
 
 from data import DOSES, folds, inputs
-from report import export, export_sensitivity
+from report import export
 from training import cnf_density, load_cnf, load_nfr, nfr_coefficients
 
 ROOT = Path(__file__).resolve().parent
@@ -71,7 +70,7 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=("archive", "train", "sensitivity", "check"),
+        choices=("archive", "train", "check"),
         default="archive",
     )
     parser.add_argument("--output", type=Path, default=ROOT / "outputs/paper")
@@ -90,21 +89,9 @@ def main():
         with np.load(reference / "grid_truth.npz") as saved:
             grid_truth = dict(saved)
         data = train(data, grid_truth, args.cache, args.reps, args.device)
-    elif args.mode == "sensitivity":
-        from estimation import train_sensitivity
-
-        size_results, bandwidth_results = train_sensitivity(
-            args.cache, args.reps, device=args.device
-        )
-        export_sensitivity(size_results, bandwidth_results, args.output)
-        return
     elif args.mode == "check":
         check(args.cache, args.device)
     export(data, args.output)
-    if args.mode in ("archive", "check"):
-        size_results = pd.read_csv(reference / "Figure7_replications.csv")
-        bandwidth_results = pd.read_csv(reference / "Figure8_replications.csv")
-        export_sensitivity(size_results, bandwidth_results, args.output)
 
 
 if __name__ == "__main__":
