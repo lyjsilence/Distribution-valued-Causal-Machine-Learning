@@ -68,7 +68,7 @@ The command reads saved replication results and writes the following files to `o
 | Table 3 | `table3.csv`, `table3.tex` | Dist-DR, Dist-IPW and Dist-DML under four nuisance specifications |
 | Table 4 | `table4.csv`, `table4.tex` | Finite-quantile reconstruction and Dist-DML functional RMSE |
 | Table 5 | `table5.csv`, `table5.tex` | Policy regret under four distributional objectives |
-| Figure 3 | `figure3.png`, `figure3.csv` | Dist-ATE curves for 0.5 versus -0.5 using NFR/CNF |
+| Figure 3 | `figure3.png` | Dist-ATE curves for 0.5 versus -0.5 using NFR/CNF |
 
 To generate one output, add its name, for example:
 

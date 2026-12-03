@@ -105,17 +105,6 @@ def figure3(data, out):
         out / "figure3.png", dpi=300, bbox_inches="tight", metadata={"Title": "Figure 3"}
     )
     plt.close(fig)
-    pd.DataFrame(
-        dict(
-            quantile=q,
-            ground=truth,
-            **{
-                name + suffix: values[j]
-                for j, name in enumerate(("DR", "IPW", "DML"))
-                for suffix, values in (("_mean", mean), ("_q025", lo), ("_q975", hi))
-            },
-        )
-    ).to_csv(out / "figure3.csv", index=False)
 
 
 def export_table1(data, out):
