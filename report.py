@@ -246,7 +246,7 @@ def export_table4(data, out):
 def export_table5(data, out):
     n = len(data["outcome_loss"])
     notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
-    regret, actions = policy_regret(
+    regret = policy_regret(
         data["policy_estimates"], data["policy_truth"], data["parameters"]
     )
     means = regret.mean(-1)
@@ -283,41 +283,6 @@ def export_table5(data, out):
             for m, method in enumerate(("Dist-DML", "QTE-based"))
         ]
     ).to_csv(out / "table5.csv", index=False)
-    rows = []
-    rng = np.random.default_rng(482017)
-    boot = rng.multinomial(n, np.full(n, 1 / n), size=9999) / n
-    for j, label in enumerate(OBJECTIVES):
-        for o, target in enumerate(("Consumer-level", "Population-level")):
-            delta = (means[:, j, o, 1] - means[:, j, o, 0]) * 10000
-            avg, stderr = summarize(delta)
-            ci = np.quantile(boot @ delta, [0.025, 0.975])
-            rows.append(
-                dict(
-                    objective=label,
-                    target=target,
-                    difference=avg,
-                    MC_SE=stderr,
-                    CI95_lower=ci[0],
-                    CI95_upper=ci[1],
-                    scale=10000,
-                )
-            )
-    pd.DataFrame(rows).to_csv(out / "paired_policy_differences.csv", index=False)
-    pd.DataFrame(
-        [
-            dict(
-                rep=r,
-                objective=label,
-                target=target,
-                method=method,
-                regret=means[r, j, o, m],
-            )
-            for r in range(n)
-            for j, label in enumerate(OBJECTIVES)
-            for o, target in enumerate(("Consumer-level", "Population-level"))
-            for m, method in enumerate(("Dist-DML", "QTE-based"))
-        ]
-    ).to_csv(out / "policy_replications.csv", index=False)
 
 
 def export(data, out, target="all"):

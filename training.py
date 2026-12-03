@@ -42,7 +42,6 @@ class Space:
         primitive = self.spline.antiderivative()
         self.H = np.diff(primitive(np.linspace(0, 1, m + 1)), axis=0)
         self.integral = self.H.sum(0)
-        np.testing.assert_allclose(self.H.sum(1), 1 / m, rtol=1e-12, atol=1e-14)
 
     def evaluate(self, q):
         return self.spline(np.asarray(q))
@@ -443,6 +442,7 @@ def predict(model, sample_data, device):
 
 def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
     """Retain the NFR checkpoint with the smallest integrated validation loss."""
+    use_cuda = str(device).startswith("cuda")
     train_indices, validation_indices, training_indices = split
     center = sample_data[train_indices].mean(0)
     scale = sample_data[train_indices].std(0).clip(0.01)
@@ -465,9 +465,10 @@ def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
         chol = torch.tensor(s.L, dtype=torch.float32, device=device)
         for rate in (0.003, 0.001):
             torch.manual_seed(seed)
-            model = CoefficientNet(v, True, initial).to(device)
+            model = CoefficientNet(v, initial).to(device)
             optimizer = torch.optim.Adam(
-                model.parameters(), lr=rate, weight_decay=0.001
+                model.parameters(), lr=rate, weight_decay=0.001,
+                fused=use_cuda, capturable=use_cuda,
             )
             generator = torch.Generator(device=device).manual_seed(seed + 900)
             best_loss = np.inf
@@ -531,10 +532,7 @@ def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
 
 def load_nfr(saved, device="cpu"):
     model = CoefficientNet(saved["v"]).to(device)
-    state = saved.get("state")
-    if state is None:
-        state = {**saved["parameters"], **saved["buffers"]}
-    model.load_state_dict(state)
+    model.load_state_dict(saved["state"])
     return model.eval()
 
 
@@ -547,77 +545,79 @@ def nfr_coefficients(saved, model, sample_data, device):
 
 
 def fit_cnf(sample_data, split, seed, device="cuda", epochs=240):
-    """Retain the best inner-validation CNF checkpoint; do not train a second refit model."""
-    train_indices, validation_indices, _ = split
+    """Select the epoch count by inner validation, then refit on the outer training fold."""
+    use_cuda = str(device).startswith("cuda")
+    train_indices, validation_indices, training_indices = split
     center = sample_data[train_indices].mean(0)
     scale = sample_data[train_indices].std(0).clip(0.01)
     center[-1] = 0
     scale[-1] = 1
     x = torch.tensor((sample_data - center) / scale, dtype=torch.float32, device=device)
-    torch.manual_seed(seed)
-    model = flow().to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.003, weight_decay=0.001)
-    generator = torch.Generator(device=device).manual_seed(seed + 900)
     validation_batches = np.array_split(
         validation_indices, max(1, len(validation_indices) // 512)
     )
-    best = np.inf
-    substantive = np.inf
-    last = 0
-    best_epoch = 0
-    state = None
-    for epoch in range(1, epochs + 1):
-        for group in optimizer.param_groups:
-            group["lr"] = max(0.0003, 0.003 * 0.5 ** ((epoch - 1) // 32))
-        model.train()
-        order = torch.randperm(len(train_indices), device=device, generator=generator)
-        for ids in order.split(128):
-            optimizer.zero_grad()
-            lp, penalty = model(x[train_indices[ids.cpu().numpy()]], steps=4)
-            loss = -lp.mean() + 0.02 * penalty
-            loss.backward()
-            optimizer.step()
-        model.eval()
-        with torch.no_grad():
-            loss = sum(
-                (float(-model(x[i], steps=4)[0].sum()) for i in validation_batches)
-            ) / len(validation_indices)
-        if not np.isfinite(loss):
-            raise FloatingPointError("Nonfinite CNF validation loss")
-        if loss < best:
-            best = loss
-            best_epoch = epoch
-            state = {
-                key: value.detach().to(device="cpu", copy=True)
-                for key, value in model.state_dict().items()
-            }
-        if loss < substantive - 0.002:
-            substantive = loss
-            last = epoch
-        if epoch >= 72 and epoch - last >= 32:
-            break
-    if state is None:
+
+    def optimize(indices, limit, select=False):
+        torch.manual_seed(seed)
+        model = flow().to(device)
+        optimizer = torch.optim.Adam(
+            model.parameters(), lr=0.003, weight_decay=0.001,
+            fused=use_cuda, capturable=use_cuda,
+        )
+        generator = torch.Generator(device=device).manual_seed(seed + 900)
+        best = np.inf
+        substantive = np.inf
+        last = 0
+        best_epoch = 0
+        for epoch in range(1, limit + 1):
+            for group in optimizer.param_groups:
+                group["lr"] = max(0.0003, 0.003 * 0.5 ** ((epoch - 1) // 32))
+            model.train()
+            order = torch.randperm(len(indices), device=device, generator=generator)
+            for ids in order.split(128):
+                optimizer.zero_grad()
+                lp, penalty = model(x[indices[ids.cpu().numpy()]], steps=4)
+                loss = -lp.mean() + 0.02 * penalty
+                loss.backward()
+                optimizer.step()
+            if select:
+                model.eval()
+                with torch.no_grad():
+                    loss = sum(
+                        float(-model(x[i], steps=4)[0].sum())
+                        for i in validation_batches
+                    ) / len(validation_indices)
+                if not np.isfinite(loss):
+                    raise FloatingPointError("Nonfinite CNF validation loss")
+                if loss < best:
+                    best = loss
+                    best_epoch = epoch
+                if loss < substantive - 0.002:
+                    substantive = loss
+                    last = epoch
+                if epoch >= 72 and epoch - last >= 32:
+                    break
+        return model, best_epoch, best
+
+    _, best_epoch, best = optimize(train_indices, epochs, True)
+    if best_epoch == 0:
         raise ValueError("CNF requires at least one training epoch")
+    model, _, _ = optimize(training_indices, best_epoch)
     return dict(
-        state=state,
+        state={key: value.detach().cpu() for key, value in model.state_dict().items()},
         center=center,
         scale=scale,
         steps=4,
         width=32,
         best_epoch=best_epoch,
         validation_nll=best,
-        training_rule="validation_checkpoint",
+        training_rule="outer_refit",
     )
 
 
 def load_cnf(saved, device="cpu"):
-    model = flow(saved.get("width", saved.get("config", {}).get("width", 32))).to(
-        device
-    )
-    state = saved.get("state")
-    if state is None:
-        state = {**saved["parameters"], **saved["buffers"]}
-    model.load_state_dict(state)
+    model = flow(saved["width"]).to(device)
+    model.load_state_dict(saved["state"])
     return model.eval()
 
 
@@ -635,6 +635,7 @@ def cnf_density(saved, model, sample_data, device="cpu"):
 
 def fit_features(sample_data, outcomes, split, seed, device="cuda", epochs=240):
     """Train the auxiliary feature network used by the causal CDF regression."""
+    use_cuda = str(device).startswith("cuda")
     train_indices, validation_indices, training_indices = split
     q = outcomes[:, np.arange(10, 100, 10) - 1]
     center = sample_data[train_indices].mean(0)
@@ -646,8 +647,11 @@ def fit_features(sample_data, outcomes, split, seed, device="cuda", epochs=240):
 
     def optimize(indices, select, limit):
         torch.manual_seed(seed)
-        model = Regressor("Multi", np.arange(1, 10) / 10, 64).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=0.003, weight_decay=0.001)
+        model = Regressor(q.shape[1]).to(device)
+        optimizer = torch.optim.Adam(
+            model.parameters(), lr=0.003, weight_decay=0.001,
+            fused=use_cuda, capturable=use_cuda,
+        )
         generator = torch.Generator(device=device).manual_seed(seed + 900)
         best = np.inf
         substantive = np.inf

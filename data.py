@@ -1,6 +1,7 @@
 "Synthetic samples, treatment assignment, and noise-convolved oracle functions."
 
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 from scipy.special import ndtr
@@ -78,6 +79,18 @@ def sample(rep, n=50000, m=100):
     return (np.column_stack((x, a)), u, mixture_quantile(outcome_weights(x), u), noise)
 
 
+def generate(directory, reps=100):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for rep in range(reps):
+        file = directory / f"r{rep:03d}.npz"
+        if file.exists():
+            continue
+        sample_data, u, base, noise = sample(rep)
+        np.savez_compressed(file, sample_data=sample_data, u=u, base=base, noise=noise)
+        print("Generated replication", rep + 1, "of", reps, flush=True)
+
+
 def outcome(sample_data, u, base, noise, case="original"):
     """Construct sorted individual outcomes under the requested DGP."""
     a = sample_data[:, -1]
@@ -117,7 +130,7 @@ def density(x, a):
 def quadrature(order=8):
     x, w = np.polynomial.legendre.leggauss(order)
     tail = np.array([1e-06, 1e-05, 0.0001, 0.001])
-    edges = np.unique(np.r_[np.arange(101) / 100, tail, 1 - tail])
+    edges = np.unique(np.r_[np.linspace(0, 1, 101), tail, 1 - tail])
     q = np.concatenate(
         [(a + b) / 2 + (b - a) * x / 2 for a, b in zip(edges[:-1], edges[1:])]
     )

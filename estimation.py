@@ -21,7 +21,6 @@ from data import (
     policy_reference,
     quadrature,
     reconstruct,
-    sample,
 )
 from training import (
     cnf_density,
@@ -169,7 +168,7 @@ def policy_regret(estimates, truth, parameters):
             result[:, :, objective, method] = np.maximum(
                 0, values[:, :, objective].max(-1) - selected
             )
-    return (result, actions)
+    return result
 
 
 def pooled_loss(estimate, truth, w):
@@ -183,7 +182,7 @@ def pooled_loss(estimate, truth, w):
     return (error**2 @ w).mean(-1)
 
 
-def nuisance(rep, fold, sample_data, outcomes, split, directory, device, original=True):
+def nuisance(rep, fold, sample_data, outcomes, split, directory, device):
     directory.mkdir(parents=True, exist_ok=True)
     nfrfile = directory / f"nfr_r{rep:03d}_f{fold}.pt"
     if not nfrfile.exists():
@@ -202,12 +201,11 @@ def nuisance(rep, fold, sample_data, outcomes, split, directory, device, origina
     cnf = torch.load(cnffile, map_location="cpu")
     cnfmodel = load_cnf(cnf, device)
     statistical = []
-    if original:
-        for name in ("LFR", "AFR", "SPLINE", "GCV"):
-            file = directory / f"{name}_r{rep:03d}_f{fold}.joblib"
-            if not file.exists():
-                joblib.dump(fit_statistical(name, sample_data, outcomes, split), file)
-            statistical.append(joblib.load(file))
+    for name in ("LFR", "AFR", "SPLINE", "GCV"):
+        file = directory / f"{name}_r{rep:03d}_f{fold}.joblib"
+        if not file.exists():
+            joblib.dump(fit_statistical(name, sample_data, outcomes, split), file)
+        statistical.append(joblib.load(file))
     return (nfr, model, cnf, cnfmodel, statistical)
 
 
@@ -338,10 +336,18 @@ def fit_grid(rep, sample_data, outcomes, case, cache, reference, device):
     n = len(sample_data)
     index = np.searchsorted(np.arange(1, 101) / 100, q, side="left").clip(0, 99)
     for fold, (split, heldout) in enumerate(folds(rep, n)):
-        nfr, model, cnf, cnfmodel, _ = nuisance(
-            rep, fold, sample_data, outcomes, split, cache / case, device, False
-        )
-        gps = np.load(cache / "gps" / f"density_r{rep:03d}_f{fold}.npz")["density"][4]
+        directory = cache / case
+        directory.mkdir(exist_ok=True)
+        file = directory / f"nfr_r{rep:03d}_f{fold}.pt"
+        if not file.exists():
+            torch.save(
+                fit_nfr(sample_data, outcomes, split, 17003 + fold + 1009 * rep, device),
+                file,
+            )
+        nfr = torch.load(file, map_location="cpu")
+        model = load_nfr(nfr, device)
+        with np.load(cache / "gps" / f"density_r{rep:03d}_f{fold}.npz") as saved:
+            gps = saved["density"][4]
         ww = weights(sample_data, split[2], heldout, gps)
         for ai, a in enumerate(DOSES):
             raw = sample_data[heldout].copy()
@@ -355,8 +361,9 @@ def fit_grid(rep, sample_data, outcomes, case, cache, reference, device):
     return estimate
 
 
-def train(cache, reps=100, device="cuda"):
-    """Generate data and oracle truths, fit estimators, and save replication-level errors."""
+def run(directory, cache, reps=100, device="cuda"):
+    """Fit estimators and save replication-level errors for the manuscript outputs."""
+    directory = Path(directory)
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)
     cases = ("dispersion", "upper_tail", "lower_tail")
@@ -365,7 +372,10 @@ def train(cache, reps=100, device="cuda"):
         if file.exists():
             continue
         print("Starting replication", rep + 1, "of", reps, flush=True)
-        sample_data, u, base, noise = sample(rep)
+        with np.load(directory / f"r{rep:03d}.npz") as saved:
+            sample_data, u, base, noise = (
+                saved[key] for key in ("sample_data", "u", "base", "noise")
+            )
         result = fit_original(
             rep, sample_data, outcome(sample_data, u, base, noise), cache, device
         )

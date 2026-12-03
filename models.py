@@ -81,39 +81,40 @@ def basis(grid):
 
 
 class Regressor(nn.Module):
-    """Batched independent MLPs or one shared MLP; no weights shared across separate heads."""
+    """MLP with residual layer normalization and an optional spline output."""
 
-    def __init__(self, name, grid, width):
+    def __init__(self, output_dim, width=64, functional=False):
         super().__init__()
-        self.groups = 1
+        self.functional = functional
         hidden = [11, width, width]
         self.weight = nn.ParameterList()
         self.bias = nn.ParameterList()
         self.scale = nn.ParameterList()
         self.shift = nn.ParameterList()
-        last = 11 if name == "NFR" else len(grid) // self.groups
+        last = 11 if functional else output_dim
         for i, j in zip(hidden, hidden[1:] + [last]):
             self.weight.append(
                 nn.Parameter(
-                    torch.empty(self.groups, i, j).uniform_(-(i ** (-0.5)), i ** (-0.5))
+                    torch.empty(1, i, j).uniform_(-(i ** (-0.5)), i ** (-0.5))
                 )
             )
             self.bias.append(
                 nn.Parameter(
-                    torch.empty(self.groups, 1, j).uniform_(-(i ** (-0.5)), i ** (-0.5))
+                    torch.empty(1, 1, j).uniform_(-(i ** (-0.5)), i ** (-0.5))
                 )
             )
         for j in hidden[1:]:
-            self.scale.append(nn.Parameter(torch.ones(self.groups, 1, j)))
-            self.shift.append(nn.Parameter(torch.zeros(self.groups, 1, j)))
-        if name == "NFR":
+            self.scale.append(nn.Parameter(torch.ones(1, 1, j)))
+            self.shift.append(nn.Parameter(torch.zeros(1, 1, j)))
+        if functional:
+            grid = np.arange(1, 10) / 10
             b = torch.tensor(basis(grid), dtype=torch.float32)
             self.register_buffer("basis", b)
             self.alpha = nn.Parameter(torch.empty(last, len(b)))
             nn.init.xavier_uniform_(self.alpha)
 
     def forward(self, x):
-        h = x.unsqueeze(0).expand(self.groups, -1, -1)
+        h = x.unsqueeze(0)
         for i, (w, b) in enumerate(zip(self.weight, self.bias)):
             h = torch.baddbmm(b, h, w)
             if i < len(self.scale):
@@ -124,13 +125,13 @@ class Regressor(nn.Module):
                     + self.shift[i]
                 )
                 h = nn.functional.dropout(h.relu(), 0.1, self.training)
-        if hasattr(self, "basis"):
+        if self.functional:
             h = h @ self.alpha @ self.basis
         return h.transpose(0, 1).reshape(x.size(0), -1)
 
 
 class ScalarFlow(nn.Module):
-    """Paper's conditional Gaussian base and gated scalar ODE. Integrate state and exact trace."""
+    """Conditional Gaussian base with a gated scalar ODE and exact trace."""
 
     def __init__(self, width):
         super().__init__()
@@ -181,51 +182,46 @@ class ScalarFlow(nn.Module):
 
 class CoefficientNet(nn.Module):
 
-    def __init__(self, v, monotone=True, initial=None):
+    def __init__(self, v, initial=None):
         super().__init__()
-        self.core = Regressor("NFR", np.arange(1, 10) / 10, 64)
+        self.core = Regressor(11, functional=True)
         if v != 5:
             self.core.alpha = nn.Parameter(torch.empty(11, v))
             nn.init.xavier_uniform_(self.core.alpha)
         self.core.basis = torch.eye(v)
-        self.monotone = monotone
         with torch.no_grad():
             self.core.weight[-1].mul_(0.01)
             self.core.bias[-1].zero_()
         initial = np.zeros(v) if initial is None else np.asarray(initial)
-        if monotone:
-            increments = np.maximum(np.diff(initial), 1e-06)
-            initial = np.r_[initial[0], increments + np.log(-np.expm1(-increments))]
+        increments = np.maximum(np.diff(initial), 1e-06)
+        initial = np.r_[initial[0], increments + np.log(-np.expm1(-increments))]
         self.register_buffer("offset", torch.tensor(initial, dtype=torch.float32))
 
     def forward(self, x):
         value = self.core(x) + self.offset
-        if self.monotone:
-            value = torch.cumsum(
-                torch.cat((value[:, :1], nn.functional.softplus(value[:, 1:])), 1), 1
-            )
-        return value
+        return torch.cumsum(
+            torch.cat((value[:, :1], nn.functional.softplus(value[:, 1:])), 1), 1
+        )
 
 
-def flow(width=32, spread=True):
+def flow(width=32):
     model = ScalarFlow(width)
-    if spread:
-        layers = model.field.linear_layers
-        with torch.no_grad():
-            for layer in layers:
-                layer.gate.bias.fill_(2.0)
-                layer.gate.weight.zero_()
-                layer.bias.weight.zero_()
-            first = layers[0].linear
-            first.weight.mul_(0.15)
-            slopes = torch.linspace(2.5, 4.0, width) * torch.where(
-                torch.arange(width) % 2 == 0, 1.0, -1.0
-            )
-            first.weight[:, 0] = slopes
-            first.bias.copy_(-slopes * torch.linspace(-2.5, 2.5, width))
-            for layer in layers[1:-1]:
-                layer.linear.weight.copy_(torch.eye(width))
-                layer.linear.bias.zero_()
-            layers[-1].linear.weight.mul_(0.08)
-            layers[-1].linear.bias.zero_()
+    layers = model.field.linear_layers
+    with torch.no_grad():
+        for layer in layers:
+            layer.gate.bias.fill_(2.0)
+            layer.gate.weight.zero_()
+            layer.bias.weight.zero_()
+        first = layers[0].linear
+        first.weight.mul_(0.15)
+        slopes = torch.linspace(2.5, 4.0, width) * torch.where(
+            torch.arange(width) % 2 == 0, 1.0, -1.0
+        )
+        first.weight[:, 0] = slopes
+        first.bias.copy_(-slopes * torch.linspace(-2.5, 2.5, width))
+        for layer in layers[1:-1]:
+            layer.linear.weight.copy_(torch.eye(width))
+            layer.linear.bias.zero_()
+        layers[-1].linear.weight.mul_(0.08)
+        layers[-1].linear.bias.zero_()
     return model
