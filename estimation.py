@@ -143,9 +143,8 @@ def population_scores(raw, grid):
 
 
 def cost_grid():
-    c1 = np.arange(10) * 0.2
-    c2 = np.arange(10) * 0.3
-    return np.array([(linear, quadratic) for quadratic in c2 for linear in c1])
+    levels = np.array([0.005, 0.010, 0.020, 0.050, 0.100, 0.200, 0.500, 1.0, 2.0, 5.0])
+    return np.array([(linear, quadratic) for quadratic in levels for linear in levels])
 
 
 def policies(scores, parameters):
