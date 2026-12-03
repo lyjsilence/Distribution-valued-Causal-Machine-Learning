@@ -1,6 +1,6 @@
 # Distribution-valued Causal Machine Learning
 
-Simulation code for *Causal Policy Evaluation with Distribution-valued Outcomes under Continuous Interventions*. The code reproduces Tables 1-5 and Figure 3.
+Simulation code for *Causal Policy Evaluation with Distribution-valued Outcomes under Continuous Interventions*. 
 
 ## Requirements
 
