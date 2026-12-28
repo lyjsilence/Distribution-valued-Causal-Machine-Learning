@@ -44,11 +44,59 @@ def kernel(h, a, observed):
     return 0.75 * np.maximum(0, 1 - value**2) / h
 
 
-def weights(sample_data, training_indices, heldout, density):
-    h = sample_data[training_indices, -1].std() * len(training_indices) ** (-0.2)
-    return np.array(
-        [kernel(h, a, sample_data[heldout, -1]) for a in DOSES]
-    ) / np.maximum(density, 0.01)
+def weights(observed, density, bandwidth):
+    k = kernel(np.asarray(bandwidth)[..., None], DOSES[:, None], observed)
+    return k / np.maximum(density, 0.01)
+
+
+def select_bandwidth(treatment, outcomes, predictions):
+    """Appendix F: pool out-of-fold NFR/CNF scores before integrating by dose."""
+    n, m = outcomes.shape
+    h0 = treatment.std() * n ** (-0.2)
+    b, epsilon = 2 * h0, 0.5
+    if not np.isfinite(h0) or h0 <= 0:
+        raise ValueError("AMISE requires positive treatment variation")
+
+    # The score is piecewise cubic on the common partition of both folds.
+    steps = np.arange(m + 1) / m
+    knots = [space(coef.shape[-1], m).knots for _, coef, _ in predictions]
+    edges = np.unique(np.concatenate([steps] + knots))
+    x, w = np.polynomial.legendre.leggauss(4)
+    half = np.diff(edges)[:, None] / 2
+    q = (edges[:-1, None] + half * (1 + x)).ravel()
+    integration = (half * w).ravel()
+    index = np.searchsorted(steps[1:], q, side="left")
+
+    bias = np.zeros((len(DOSES), len(q)))
+    mean = np.zeros_like(bias)
+    second = np.zeros_like(bias)
+    for heldout, coef, gps in predictions:
+        basis = space(coef.shape[-1], m).evaluate(q)
+        observed = treatment[heldout]
+        pilot = weights(observed, gps, h0)
+        # The regression term cancels in the two pilot Dist-APOs.
+        delta = weights(observed, gps, b)
+        delta -= weights(observed, gps, epsilon * b)
+        delta /= b**2 * (1 - epsilon**2)
+        for start in range(0, len(heldout), 512):
+            block = slice(start, start + 512)
+            y = outcomes[heldout[block]][:, index]
+            for j in range(len(DOSES)):
+                mu = coef[j, block] @ basis.T
+                residual = y - mu
+                bias[j] += delta[j, block] @ residual
+                score = mu + pilot[j, block, None] * residual
+                mean[j] += score.sum(0)
+                second[j] += np.einsum("ij,ij->j", score, score)
+
+    squared_bias = (bias / n) ** 2 @ integration
+    variance = h0 * ((second / n - (mean / n) ** 2) @ integration)
+    if not (np.all(squared_bias > 0) and np.all(variance > 0)):
+        raise ValueError("No interior AMISE minimum: check pilot scores and overlap")
+    bandwidth = (variance / (4 * n * squared_bias)) ** 0.2
+    if not np.all(np.isfinite(bandwidth) & (bandwidth > 0)):
+        raise ValueError("Invalid AMISE bandwidth")
+    return bandwidth
 
 
 def functional_scores(coefficients, empirical):
@@ -226,9 +274,12 @@ def fit_original(rep, sample_data, outcomes, cache, device):
     truth = np.zeros((3, len(q)))
     loss = np.zeros(5)
     gps_loss = np.zeros(5)
+    (cache / "amise").mkdir(parents=True, exist_ok=True)
     terms = []
     empirical = np.zeros((3, m))
     cdf = np.zeros((3, 1401))
+    predictions = []
+    models = []
     for fold, (split, heldout) in enumerate(folds(rep, n)):
         nfr, model, cnf, cnfmodel, statistical = nuisance(
             rep, fold, sample_data, outcomes, split, cache / "original", device
@@ -252,7 +303,15 @@ def fit_original(rep, sample_data, outcomes, cache, device):
                 )
             )
             np.savez_compressed(file, density=gps)
-        ww = np.array([weights(sample_data, split[2], heldout, p) for p in gps])
+        coef = np.stack([nfr_coefficients(nfr, model, raw, device) for raw in evals])
+        predictions.append((heldout, coef, gps[4]))
+        models.append((split, statistical, gps))
+
+    bandwidth = select_bandwidth(sample_data[:, -1], outcomes, predictions)
+    for fold, (heldout, nfr_coef, _) in enumerate(predictions):
+        split, statistical, gps = models[fold]
+        v = nfr_coef.shape[-1]
+        ww = weights(sample_data[heldout, -1], gps, bandwidth)
         exact = np.array(
             [
                 density(sample_data[heldout, :10], np.full(len(heldout), a))
@@ -260,7 +319,7 @@ def fit_original(rep, sample_data, outcomes, cache, device):
             ]
         )
         gps_loss += np.sum((gps - exact) ** 2, axis=(1, 2)) / (3 * n)
-        coefficients = np.zeros((3, nfr["v"]))
+        coefficients = np.zeros((3, v))
         for start in range(0, len(heldout), 64):
             rows = heldout[start : start + 64]
             ref = conditional_reference(
@@ -270,7 +329,7 @@ def fit_original(rep, sample_data, outcomes, cache, device):
             for ai, a in enumerate(DOSES):
                 raw = sample_data[rows].copy()
                 raw[:, -1] = a
-                coeff = nfr_coefficients(nfr, model, raw, device)
+                coeff = nfr_coef[ai, start : start + len(rows)]
                 mu = []
                 for saved in statistical:
                     value = predict_statistical(saved, raw)
@@ -279,7 +338,7 @@ def fit_original(rep, sample_data, outcomes, cache, device):
                         if saved["response"] == "step"
                         else value @ space(saved["v"], m).evaluate(q).T
                     )
-                mu = np.array(mu + [coeff @ space(nfr["v"], m).evaluate(q).T])
+                mu = np.array(mu + [coeff @ space(v, m).evaluate(q).T])
                 loss += np.sum((mu - ref[ai]) ** 2 @ w, axis=1) / (3 * n)
                 local = ww[:, ai, start : start + len(rows)]
                 observed = outcomes[rows][:, index]
@@ -290,13 +349,15 @@ def fit_original(rep, sample_data, outcomes, cache, device):
                     + np.einsum("gn,onq->ogq", local, observed[None] - mu) / n
                 )
                 coefficients[ai] += (coeff * (1 - local[4, :, None])).sum(0) / n
-        terms.append((nfr["v"], coefficients))
+        terms.append((v, coefficients))
         empirical += ww[4] @ outcomes[heldout] / n
-        file = cache / "original" / f"cdf_r{rep:03d}_f{fold}.npz"
+        file = cache / "amise" / f"cdf_r{rep:03d}_f{fold}.npz"
+        contribution = None
         if file.exists():
             with np.load(file) as f:
-                cdf += f["contribution"]
-        else:
+                if np.array_equal(f["bandwidth"], bandwidth):
+                    contribution = f["contribution"]
+        if contribution is None:
             featurefile = cache / "original" / f"features_r{rep:03d}_f{fold}.pt"
             if not featurefile.exists():
                 torch.save(
@@ -310,8 +371,8 @@ def fit_original(rep, sample_data, outcomes, cache, device):
             contribution = cdf_contribution(
                 saved, feature_model, sample_data, outcomes, heldout, ww[4]
             )
-            np.savez_compressed(file, contribution=contribution)
-            cdf += contribution
+            np.savez_compressed(file, contribution=contribution, bandwidth=bandwidth)
+        cdf += contribution
     framework = np.stack(
         [
             np.stack((dr[o], ipw[g], dml[o, g]))
@@ -326,6 +387,7 @@ def fit_original(rep, sample_data, outcomes, cache, device):
         axis=1,
     )
     return dict(
+        bandwidth=bandwidth,
         outcome_loss=loss,
         gps_loss=np.sqrt(gps_loss),
         crossed_loss=pooled_loss(dml, truth, w),
@@ -340,7 +402,9 @@ def fit_grid(rep, sample_data, outcomes, case, cache, reference, device):
     q = reference["quantiles"]
     estimate = np.zeros((3, len(q)))
     n = len(sample_data)
-    index = np.searchsorted(np.arange(1, 101) / 100, q, side="left").clip(0, 99)
+    m = outcomes.shape[1]
+    index = np.searchsorted(np.arange(1, m + 1) / m, q, side="left").clip(0, m - 1)
+    predictions = []
     for fold, (split, heldout) in enumerate(folds(rep, n)):
         directory = cache / case
         directory.mkdir(exist_ok=True)
@@ -354,27 +418,34 @@ def fit_grid(rep, sample_data, outcomes, case, cache, reference, device):
         model = load_nfr(nfr, device)
         with np.load(cache / "gps" / f"density_r{rep:03d}_f{fold}.npz") as saved:
             gps = saved["density"][4]
-        ww = weights(sample_data, split[2], heldout, gps)
-        for ai, a in enumerate(DOSES):
+        coefficients = []
+        for a in DOSES:
             raw = sample_data[heldout].copy()
             raw[:, -1] = a
-            coeff = nfr_coefficients(nfr, model, raw, device)
+            coefficients.append(nfr_coefficients(nfr, model, raw, device))
+        predictions.append((heldout, np.stack(coefficients), gps))
+
+    bandwidth = select_bandwidth(sample_data[:, -1], outcomes, predictions)
+    for heldout, coefficients, gps in predictions:
+        ww = weights(sample_data[heldout, -1], gps, bandwidth)
+        for ai, coeff in enumerate(coefficients):
             local = (coeff * (1 - ww[ai, :, None])).sum(0) / n
             estimate[ai] += (
-                local @ space(nfr["v"]).evaluate(q).T
+                local @ space(coeff.shape[1], m).evaluate(q).T
                 + (ww[ai] @ outcomes[heldout] / n)[index]
             )
-    return estimate
+    return estimate, bandwidth
 
 
 def run(directory, cache, reps=100, device="cuda"):
     """Fit estimators and save replication-level errors for the manuscript outputs."""
     directory = Path(directory)
     cache = Path(cache)
-    cache.mkdir(parents=True, exist_ok=True)
+    results = cache / "amise"
+    results.mkdir(parents=True, exist_ok=True)
     cases = ("dispersion", "upper_tail", "lower_tail")
     for rep in range(reps):
-        file = cache / f"r{rep:03d}.npz"
+        file = results / f"r{rep:03d}.npz"
         if file.exists():
             continue
         print("Starting replication", rep + 1, "of", reps, flush=True)
@@ -387,6 +458,7 @@ def run(directory, cache, reps=100, device="cuda"):
         )
         result["policy_truth"] = policy_reference(sample_data, device)
         gridloss = np.empty((3, 4))
+        grid_bandwidth = np.empty((len(cases), len(DOSES)))
         for ci, case in enumerate(cases):
             print("Evaluating", case, "for replication", rep + 1, flush=True)
             reference = grid_reference(sample_data, case, device)
@@ -400,7 +472,7 @@ def run(directory, cache, reps=100, device="cuda"):
                 gridloss[ci, method] = pooled_loss(
                     reconstructed, reference["truth"], reference["weights"]
                 )
-            estimate = fit_grid(
+            estimate, grid_bandwidth[ci] = fit_grid(
                 rep,
                 sample_data,
                 outcome(sample_data, u, base, noise, case),
@@ -413,6 +485,7 @@ def run(directory, cache, reps=100, device="cuda"):
                 estimate, reference["truth"], reference["weights"]
             )
         result["grid_loss"] = gridloss
+        result["grid_bandwidth"] = grid_bandwidth
         np.savez_compressed(file, **result)
         print("Replication", rep + 1, "of", reps, flush=True)
 
@@ -421,7 +494,7 @@ def load_results(cache, reps, parameters):
     """Read results created by the local training run, without fitting any models."""
     results = []
     for rep in range(reps):
-        with np.load(Path(cache) / f"r{rep:03d}.npz") as saved:
+        with np.load(Path(cache) / "amise" / f"r{rep:03d}.npz") as saved:
             results.append(dict(saved))
     output = {key: np.stack([result[key] for result in results]) for key in results[0]}
     output["quantiles"], output["weights"] = quadrature()
