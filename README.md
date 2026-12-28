@@ -4,7 +4,7 @@ Simulation code for *Causal Policy Evaluation with Distribution-valued Outcomes 
 
 ## Requirements
 
-Use Python 3.12 for data generation, estimation and aggregation. Package versions are listed in `requirements.txt`.
+Use Python 3.8.20 for data generation, estimation and aggregation. Package versions are listed in `requirements.txt`.
 
 ```bash
 python -m pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu118
