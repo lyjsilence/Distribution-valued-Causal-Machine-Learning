@@ -13,11 +13,13 @@ from scipy.stats import norm
 from sklearn.linear_model import Lasso
 from sklearn.preprocessing import PolynomialFeatures, SplineTransformer
 import torch
+import xgboost as xgb
 
 from data import DOSES
 from models import CoefficientNet, Regressor, flow
 
 BASES = (5, 9, 15, 25)
+XGB_VERSION = xgb.__version__
 
 
 class Space:
@@ -293,6 +295,53 @@ def multi_gps(sample_data, split, evals):
         sample_data[training_indices, -1], ha * sample_data[training_indices, -1].std()
     )
     return (fit(x, yy, pen, f(evals[0][:, :-1])).T, dict(val=loss, ha=ha, penalty=pen))
+
+
+def xgb_gps(sample_data, split, heldout, seed):
+    """Fit one boosted kernel-response regression per dose within the outer fold."""
+    train, validation, full = split
+    x, a = sample_data[:, :-1], sample_data[:, -1]
+    scale = a[train].std()
+
+    def target(rows, h):
+        z = (a[rows, None] - DOSES) / h
+        return np.exp(-0.5 * z**2) / (np.sqrt(2 * np.pi) * h)
+
+    params = dict(
+        objective="reg:squarederror", eval_metric="rmse", tree_method="hist",
+        max_bin=128, eta=0.06, min_child_weight=25, reg_lambda=1, nthread=1, seed=seed,
+    )
+    dtrain, dval, dfull, dtest = [
+        xgb.DMatrix(x[rows], nthread=1) for rows in (train, validation, full, heldout)
+    ]
+    validation_target = target(validation, 0.2 * scale)
+    candidates = []
+    for ratio in (0.16, 0.28, 0.48):
+        response = target(train, ratio * scale)
+        for depth in (2, 4):
+            losses, rounds = [], []
+            for j in range(len(DOSES)):
+                dtrain.set_label(response[:, j])
+                dval.set_label(validation_target[:, j])
+                model = xgb.train(
+                    dict(params, max_depth=depth), dtrain, 500,
+                    evals=[(dval, "validation")], early_stopping_rounds=30,
+                    verbose_eval=False,
+                )
+                rounds.append(model.best_iteration + 1)
+                losses.append(model.best_score**2)
+            candidates.append((np.mean(losses), ratio, depth, rounds))
+
+    loss, ratio, depth, rounds = min(candidates)
+    response = target(full, ratio * a[full].std())
+    predictions = []
+    for j, count in enumerate(rounds):
+        dfull.set_label(response[:, j])
+        model = xgb.train(dict(params, max_depth=depth), dfull, count)
+        predictions.append(model.predict(dtest))
+    return np.array(predictions, dtype=float), dict(
+        validation_mse=loss, bandwidth_ratio=ratio, max_depth=depth, rounds=rounds
+    )
 
 
 def kernel_density(sample_data, indices, evals):

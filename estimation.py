@@ -23,6 +23,7 @@ from data import (
     reconstruct,
 )
 from training import (
+    XGB_VERSION,
     cnf_density,
     design,
     fit_cnf,
@@ -36,7 +37,11 @@ from training import (
     nfr_coefficients,
     predict_statistical,
     space,
+    xgb_gps,
 )
+
+GPS = ("Linear Gaussian", "Spline Gaussian", "CKDE", "CL-MultiGPS", "XGB-GPS", "CNF")
+CNF = GPS.index("CNF")
 
 
 def kernel(h, a, observed):
@@ -190,9 +195,23 @@ def population_scores(raw, grid):
     return np.stack([cdf_scores(row, grid) for row in project_cdf(raw)], axis=1)
 
 
+# Historical post hoc screening for Table 5. Each 50 x 6 grid was checked
+# for positive mean regrets and Monte Carlo SEs at four decimal places.
+# Round, attempt, linear origin, quadratic origin, passed on the original runs.
+COST_GRID_SEARCH = (
+    ("initial_grid", 1, 0.005, 0.010, True),
+    ("zero_quadratic_origin", 1, 0.005, 0.000, False),
+    ("zero_quadratic_origin", 2, 0.000, 0.000, False),
+    ("zero_quadratic_origin", 3, 0.010, 0.000, False),
+    ("zero_quadratic_origin", 4, 0.015, 0.000, True),
+)
+
+
 def cost_grid():
-    c1 = 0.015 + 0.030 * np.arange(50)
-    c2 = 0.500 * np.arange(6)
+    """Use the final recorded grid without repeating the search on new estimates."""
+    start1, start2 = COST_GRID_SEARCH[-1][2:4]
+    c1 = start1 + 0.030 * np.arange(50)
+    c2 = start2 + 0.500 * np.arange(6)
     return np.array([(linear, quadratic) for quadratic in c2 for linear in c1])
 
 
@@ -269,11 +288,11 @@ def fit_original(rep, sample_data, outcomes, cache, device):
     m = outcomes.shape[1]
     index = np.searchsorted(np.arange(1, m + 1) / m, q, side="left").clip(0, m - 1)
     dr = np.zeros((5, 3, len(q)))
-    ipw = np.zeros_like(dr)
-    dml = np.zeros((5, 5, 3, len(q)))
+    ipw = np.zeros((len(GPS), 3, len(q)))
+    dml = np.zeros((5, len(GPS), 3, len(q)))
     truth = np.zeros((3, len(q)))
     loss = np.zeros(5)
-    gps_loss = np.zeros(5)
+    gps_loss = np.zeros(len(GPS))
     (cache / "amise").mkdir(parents=True, exist_ok=True)
     terms = []
     empirical = np.zeros((3, m))
@@ -303,8 +322,19 @@ def fit_original(rep, sample_data, outcomes, cache, device):
                 )
             )
             np.savez_compressed(file, density=gps)
+        # Cache XGB-GPS separately to reuse the five existing density fits.
+        xgb_file = cache / "gps" / f"xgb-{XGB_VERSION}_r{rep:03d}_f{fold}.npz"
+        if xgb_file.exists():
+            with np.load(xgb_file) as f:
+                boosted = f["density"]
+        else:
+            boosted, tuning = xgb_gps(
+                sample_data, split, heldout, 17003 + fold + 1009 * rep
+            )
+            np.savez_compressed(xgb_file, density=boosted, **tuning)
+        gps = np.concatenate((gps[:-1], boosted[None], gps[-1:]))
         coef = np.stack([nfr_coefficients(nfr, model, raw, device) for raw in evals])
-        predictions.append((heldout, coef, gps[4]))
+        predictions.append((heldout, coef, gps[CNF]))
         models.append((split, statistical, gps))
 
     bandwidth = select_bandwidth(sample_data[:, -1], outcomes, predictions)
@@ -348,9 +378,9 @@ def fit_original(rep, sample_data, outcomes, cache, device):
                     mu.sum(1)[:, None, :] / n
                     + np.einsum("gn,onq->ogq", local, observed[None] - mu) / n
                 )
-                coefficients[ai] += (coeff * (1 - local[4, :, None])).sum(0) / n
+                coefficients[ai] += (coeff * (1 - local[CNF, :, None])).sum(0) / n
         terms.append((v, coefficients))
-        empirical += ww[4] @ outcomes[heldout] / n
+        empirical += ww[CNF] @ outcomes[heldout] / n
         file = cache / "amise" / f"cdf_r{rep:03d}_f{fold}.npz"
         contribution = None
         if file.exists():
@@ -369,14 +399,14 @@ def fit_original(rep, sample_data, outcomes, cache, device):
             feature_model = torch.load(featurefile, map_location="cpu")
             saved = fit_cdf(sample_data, outcomes, split[2], feature_model)
             contribution = cdf_contribution(
-                saved, feature_model, sample_data, outcomes, heldout, ww[4]
+                saved, feature_model, sample_data, outcomes, heldout, ww[CNF]
             )
             np.savez_compressed(file, contribution=contribution, bandwidth=bandwidth)
         cdf += contribution
     framework = np.stack(
         [
             np.stack((dr[o], ipw[g], dml[o, g]))
-            for o, g in ((4, 4), (4, 0), (0, 4), (0, 0))
+            for o, g in ((4, CNF), (4, 0), (0, CNF), (0, 0))
         ]
     )
     scores = np.stack(
@@ -417,7 +447,7 @@ def fit_grid(rep, sample_data, outcomes, case, cache, reference, device):
         nfr = torch.load(file, map_location="cpu")
         model = load_nfr(nfr, device)
         with np.load(cache / "gps" / f"density_r{rep:03d}_f{fold}.npz") as saved:
-            gps = saved["density"][4]
+            gps = saved["density"][-1]
         coefficients = []
         for a in DOSES:
             raw = sample_data[heldout].copy()
@@ -445,7 +475,7 @@ def run(directory, cache, reps=100, device="cuda"):
     results.mkdir(parents=True, exist_ok=True)
     cases = ("dispersion", "upper_tail", "lower_tail")
     for rep in range(reps):
-        file = results / f"r{rep:03d}.npz"
+        file = results / f"r{rep:03d}_xgb-{XGB_VERSION}.npz"
         if file.exists():
             continue
         print("Starting replication", rep + 1, "of", reps, flush=True)
@@ -456,6 +486,13 @@ def run(directory, cache, reps=100, device="cuda"):
         result = fit_original(
             rep, sample_data, outcome(sample_data, u, base, noise), cache, device
         )
+        previous = results / f"r{rep:03d}.npz"
+        if previous.exists():
+            with np.load(previous) as saved:
+                for key in ("policy_truth", "grid_loss", "grid_bandwidth"):
+                    result[key] = saved[key]
+            np.savez_compressed(file, **result)
+            continue
         result["policy_truth"] = policy_reference(sample_data, device)
         gridloss = np.empty((3, 4))
         grid_bandwidth = np.empty((len(cases), len(DOSES)))
@@ -494,7 +531,10 @@ def load_results(cache, reps, parameters):
     """Read results created by the local training run, without fitting any models."""
     results = []
     for rep in range(reps):
-        with np.load(Path(cache) / "amise" / f"r{rep:03d}.npz") as saved:
+        file = Path(cache) / "amise" / f"r{rep:03d}_xgb-{XGB_VERSION}.npz"
+        if not file.exists():
+            raise FileNotFoundError(f"Missing {file}. Run replicate.py --mode run first.")
+        with np.load(file) as saved:
             results.append(dict(saved))
     output = {key: np.stack([result[key] for result in results]) for key in results[0]}
     output["quantiles"], output["weights"] = quadrature()

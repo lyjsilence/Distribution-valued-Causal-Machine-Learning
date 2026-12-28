@@ -9,11 +9,9 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from estimation import policy_regret
+from estimation import GPS, policy_regret
 
 OUTCOMES = ("LFR", "AFR", "SPLINE", "PSR", "NFR")
-
-GPS = ("Linear Gaussian", "Spline Gaussian", "CKDE", "CL-MultiGPS", "CNF")
 
 OBJECTIVES = (
     "Mean",
@@ -33,6 +31,7 @@ def entry(x, se, decimals=4, se_decimals=None):
 
 
 def table(out, number, caption, headers, rows, notes="", top=""):
+    columns = max(len(row) for row in [headers] + rows)
     text = [
         "\\begin{table}[t]",
         "\\centering",
@@ -40,7 +39,7 @@ def table(out, number, caption, headers, rows, notes="", top=""):
         "\\label{tab:simulation-" + str(number) + "}",
         "\\small",
         "\\resizebox{\\linewidth}{!}{%",
-        "\\begin{tabular}{l" + "c" * (len(headers) - 1) + "}",
+        "\\begin{tabular}{l" + "c" * (columns - 1) + "}",
         "\\toprule",
     ]
     if top:
@@ -123,8 +122,8 @@ def export_table1(data, out):
         ]
     ).to_csv(out / "table1.csv", index=False)
     rows = [
-        ["Outcome MISE ($\\times10^3$)"] + [entry(x, s) for x, s in zip(om, os)],
-        ["\\multicolumn{6}{c}{Panel B: Generalized propensity density}"],
+        ["\\multicolumn{2}{l}{Outcome MISE ($\\times10^3$)}"] + [entry(x, s) for x, s in zip(om, os)],
+        ["\\multicolumn{7}{c}{Panel B: Generalized propensity density}"],
         ["Metric", *GPS],
         ["RMSE"] + [entry(x, s) for x, s in zip(gm, gs)],
     ]
@@ -132,10 +131,10 @@ def export_table1(data, out):
         out,
         1,
         "Comparison of nuisance estimation accuracy.",
-        ["Metric", *OUTCOMES],
+        ["\\multicolumn{2}{l}{Metric}", *OUTCOMES],
         rows,
         notes,
-        "\\multicolumn{6}{c}{Panel A: Outcome regression} \\\\",
+        "\\multicolumn{7}{c}{Panel A: Outcome regression} \\\\",
     )
 
 
@@ -144,7 +143,7 @@ def export_table2(data, out):
     notes = f"Mean $\\pm$ Monte Carlo SE over {n} paired replications."
     mean, se = summarize(data["crossed_loss"] * 10000)
     rows = [
-        [name] + [entry(mean[i, j], se[i, j], se_decimals=5) for j in range(5)]
+        [name] + [entry(mean[i, j], se[i, j], se_decimals=5) for j in range(len(GPS))]
         for i, name in enumerate(OUTCOMES)
     ]
     table(
