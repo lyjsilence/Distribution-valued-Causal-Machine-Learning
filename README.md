@@ -4,7 +4,7 @@ Simulation code for *Causal Policy Evaluation with Distribution-valued Outcomes 
 
 ## Requirements
 
-Use Python 3.12 and XGBoost 3.5.0 to reproduce the XGB-GPS benchmark. The original experiments used Python 3.8.20 and PyTorch 2.3.0+cu118. On Python 3.8, `requirements.txt` selects XGBoost 2.1.4 for compatibility. Its predictions can differ from those of 3.5.0.
+The package versions for Python 3.8 and 3.12 are listed in `requirements.txt`. Use the same environment for data generation, estimation and aggregation.
 
 ```bash
 python -m pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu118
@@ -33,21 +33,17 @@ python replicate.py --mode generate
 
 The simulation uses 100 independent replications, each with 50,000 individuals, 10 covariates and 100 repeated outcome observations per individual.
 
-
 ## 2. Run the experiment
 
 ```bash
 python replicate.py --mode run
 ```
 
-This command reads the generated samples, fits the nuisance estimators, computes oracle distributions and saves replication results under `outputs/simulation/amise/`. 
+This command reads the generated samples, fits the nuisance estimators, computes oracle distributions and saves replication results under `outputs/simulation/amise/`.
 
 The five outcome estimators are LFR, AFR, SPLINE, PSR and NFR. The six propensity estimators are Linear Gaussian, Spline Gaussian, CKDE, CL-MultiGPS, XGB-GPS and CNF.
 
-XGB-GPS fits a separate boosted tree model for each intervention level using Gaussian kernel responses. Within each training fold, validation selects a common kernel bandwidth and tree depth and a separate number of boosting rounds for each level. All 30 combinations use the same dose-specific AMISE bandwidths for Dist-DML.
-
-Run `--mode run` before aggregation to add XGB-GPS to an existing run. The code reuses cached nuisance fits and saves the expanded results as `rNNN_xgb-VERSION.npz`. Use the same XGBoost version for estimation and aggregation.
-
+All 30 combinations use the same dose-specific AMISE bandwidths for Dist-DML. The code reuses cached nuisance estimates when available.
 
 ## 3. Aggregate results
 
