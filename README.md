@@ -21,7 +21,7 @@ Run commands from the repository root. Training and oracle calculations use CUDA
 | `data.py` | Simulation DGPs and oracle distributions |
 | `models.py` | NFR and CNF neural networks |
 | `training.py` | Nuisance estimation and model selection |
-| `estimation.py` | Cross-fitted causal estimates, policy evaluation and the post hoc cost-grid search for Table 5 |
+| `estimation.py` | Cross-fitted causal estimates, policy evaluation and the 300 cost pairs for Table 5 |
 | `report.py` | Tables 1-5 and Figure 3 |
 | `figures/figure3.png` | Figure 3 displayed below |
 

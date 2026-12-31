@@ -195,19 +195,9 @@ def population_scores(raw, grid):
     return np.stack([cdf_scores(row, grid) for row in project_cdf(raw)], axis=1)
 
 
-COST_GRID_SEARCH = (
-    ("initial_grid", 1, 0.005, 0.010, True),
-    ("zero_quadratic_origin", 1, 0.005, 0.000, False),
-    ("zero_quadratic_origin", 2, 0.000, 0.000, False),
-    ("zero_quadratic_origin", 3, 0.010, 0.000, False),
-    ("zero_quadratic_origin", 4, 0.015, 0.000, True),
-)
-
-
 def cost_grid():
-    start1, start2 = COST_GRID_SEARCH[-1][2:4]
-    c1 = start1 + 0.030 * np.arange(50)
-    c2 = start2 + 0.500 * np.arange(6)
+    c1 = 0.015 + 0.030 * np.arange(50)
+    c2 = 0.500 * np.arange(6)
     return np.array([(linear, quadratic) for quadratic in c2 for linear in c1])
 
 
