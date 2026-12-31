@@ -1,5 +1,3 @@
-"Simulation samples and oracle distributions under continuous interventions."
-
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,10 +33,6 @@ def outcome_weights(x):
 
 def mixture_quantile(weights, u):
     table = beta_table()
-    if u.ndim == 1:
-        return weights @ np.array(
-            [np.interp(u, np.linspace(0, 1, len(b)), b) for b in table]
-        )
     pos = u * 16384
     index = np.minimum(pos.astype(int), 16383)
     fraction = pos - index
@@ -64,7 +58,6 @@ def perturbation(case, u):
 
 
 def sample(rep, n=50000, m=100):
-    """Generate one replication using independent streams for covariates, treatment, outcomes, and noise."""
     streams = [
         np.random.default_rng(s) for s in np.random.SeedSequence(921000 + rep).spawn(5)
     ]
@@ -84,15 +77,11 @@ def generate(directory, reps=100):
     directory.mkdir(parents=True, exist_ok=True)
     for rep in range(reps):
         file = directory / f"r{rep:03d}.npz"
-        if file.exists():
-            continue
         sample_data, u, base, noise = sample(rep)
         np.savez_compressed(file, sample_data=sample_data, u=u, base=base, noise=noise)
-        print("Generated replication", rep + 1, "of", reps, flush=True)
 
 
 def outcome(sample_data, u, base, noise, case="original"):
-    """Construct sorted individual outcomes under the requested DGP."""
     a = sample_data[:, -1]
     outcomes = (
         (a.mean() + np.exp(a))[:, None] * base
@@ -108,7 +97,6 @@ def outcome(sample_data, u, base, noise, case="original"):
 
 
 def folds(rep, n=50000):
-    """Return individual-level outer folds and their inner training/validation split."""
     seed = 921000 + rep
     for fold, (training_indices, heldout) in enumerate(
         KFold(2, shuffle=True, random_state=seed + 3000).split(np.arange(n))
@@ -127,8 +115,8 @@ def density(x, a):
     ) / width
 
 
-def quadrature(order=8):
-    x, w = np.polynomial.legendre.leggauss(order)
+def quadrature():
+    x, w = np.polynomial.legendre.leggauss(8)
     tail = np.array([1e-06, 1e-05, 0.0001, 0.001])
     edges = np.unique(np.r_[np.linspace(0, 1, 101), tail, 1 - tail])
     q = np.concatenate(
@@ -138,8 +126,7 @@ def quadrature(order=8):
     return (q, weights)
 
 
-def noise_convolution(mass, dy, low=0.0):
-    """Convolve probability masses with Gaussian noise of standard deviation 0.05."""
+def noise_convolution(mass, dy, low):
     radius = int(np.ceil(0.45 / dy))
     k = np.arange(-radius, radius + 1)
     noise = ndtr((k + 0.5) * dy / 0.05) - ndtr((k - 0.5) * dy / 0.05)
@@ -162,7 +149,6 @@ def noise_convolution(mass, dy, low=0.0):
 
 
 def conditional_quantiles(cdf, grid, q):
-    """Invert a batch of conditional CDFs on the open quantile domain."""
     points = (
         torch.tensor(q, dtype=torch.float64, device=cdf.device)
         .expand(len(cdf), -1)
@@ -178,7 +164,6 @@ def conditional_quantiles(cdf, grid, q):
 def conditional_distributions(
     x, mean_a, case="original", device="cuda", resolution=None
 ):
-    """Yield each intervention's CDF, grid, location shift, and latent quadrature values."""
     table = beta_table()
     u = (np.arange(16384) + 0.5) / 16384
     latent = torch.tensor(
@@ -221,7 +206,6 @@ def conditional_distributions(
 
 
 def conditional_reference(x, mean_a, q, case="original", device="cuda"):
-    """Calculate true conditional quantiles, including the additive Gaussian noise."""
     curves = []
     for cdf, grid, shift, _ in conditional_distributions(x, mean_a, case, device):
         value = conditional_quantiles(cdf, grid, q) + shift[:, None]
@@ -230,15 +214,15 @@ def conditional_reference(x, mean_a, q, case="original", device="cuda"):
 
 
 def grid_reference(sample_data, case, device="cuda"):
-    """Generate Table 4's oracle curves, means, and selected quantiles from the DGP."""
     q, weights = quadrature()
     evaluation = np.r_[q, np.concatenate(GRIDS)]
     truth = np.zeros((3, len(evaluation)))
     n = len(sample_data)
+    mean_a = sample_data[:, -1].mean()
     for start in range(0, n, 64):
         curves = conditional_reference(
             sample_data[start : start + 64, :10],
-            sample_data[:, -1].mean(),
+            mean_a,
             evaluation,
             case,
             device,
@@ -262,7 +246,6 @@ def grid_reference(sample_data, case, device="cuda"):
 
 
 def policy_reference(sample_data, device="cuda"):
-    """Compute the two true policy objectives independently from the original DGP."""
     q, weights = quadrature()
     evaluation = np.r_[q, 0.1, 0.9]
     theta = np.zeros((3, len(evaluation)))
@@ -308,7 +291,6 @@ def policy_reference(sample_data, device="cuda"):
 
 
 def reconstruct(points, knots, mean, q):
-    """Interpolate oracle quantiles, extend the tails, and apply mean calibration."""
     curve = np.stack([np.interp(q, knots, row) for row in points])
     edges = np.r_[0, knots, 1]
     augmented = np.column_stack((points[:, 0], points, points[:, -1]))

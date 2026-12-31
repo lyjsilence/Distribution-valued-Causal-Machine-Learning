@@ -1,20 +1,20 @@
-"Reproduce simulation Tables 1--5 and Figure 3."
-
 import argparse
 from pathlib import Path
 
 import torch
 
 from data import generate
-from estimation import cost_grid, load_results, run
+from estimation import load_results, run
 from report import export
 
 ROOT = Path(__file__).resolve().parent
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("generate", "run", "aggregate"), default="run")
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--mode", choices=("generate", "run", "aggregate"), default="run"
+    )
     parser.add_argument(
         "--target",
         choices=("all", "table1", "table2", "table3", "table4", "table5", "figure3"),
@@ -34,7 +34,7 @@ def main():
     elif args.mode == "run":
         run(args.data_dir, args.cache, args.reps, args.device)
     else:
-        data = load_results(args.cache, args.reps, cost_grid())
+        data = load_results(args.cache, args.reps)
         export(data, args.output, args.target)
 
 

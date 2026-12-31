@@ -1,5 +1,3 @@
-"Tables, Monte Carlo summaries, and manuscript figures."
-
 from pathlib import Path
 
 import matplotlib
@@ -25,9 +23,8 @@ def summarize(x):
     return (x.mean(0), x.std(0, ddof=1) / np.sqrt(len(x)))
 
 
-def entry(x, se, decimals=4, se_decimals=None):
-    se_decimals = decimals if se_decimals is None else se_decimals
-    return f"${x:.{decimals}f}" + "\\pm" + f"{se:.{se_decimals}f}$"
+def entry(x, se, se_decimals=4):
+    return f"${x:.4f}" + "\\pm" + f"{se:.{se_decimals}f}$"
 
 
 def table(out, number, caption, headers, rows, notes="", top=""):
@@ -101,7 +98,10 @@ def figure3(data, out):
     axes[0].set_ylabel("Distributional treatment effect")
     axes[0].legend(loc="best", frameon=False)
     fig.savefig(
-        out / "figure3.png", dpi=300, bbox_inches="tight", metadata={"Title": "Figure 3"}
+        out / "figure3.png",
+        dpi=300,
+        bbox_inches="tight",
+        metadata={"Title": "Figure 3"},
     )
     plt.close(fig)
 
@@ -122,7 +122,8 @@ def export_table1(data, out):
         ]
     ).to_csv(out / "table1.csv", index=False)
     rows = [
-        ["\\multicolumn{2}{l}{Outcome MISE ($\\times10^3$)}"] + [entry(x, s) for x, s in zip(om, os)],
+        ["\\multicolumn{2}{l}{Outcome MISE ($\\times10^3$)}"]
+        + [entry(x, s) for x, s in zip(om, os)],
         ["\\multicolumn{7}{c}{Panel B: Generalized propensity density}"],
         ["Metric", *GPS],
         ["RMSE"] + [entry(x, s) for x, s in zip(gm, gs)],
@@ -274,7 +275,6 @@ def export_table5(data, out):
 
 
 def export(data, out, target="all"):
-    """Write the requested manuscript output from locally computed replication results."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     tables = {
@@ -289,4 +289,3 @@ def export(data, out, target="all"):
             write(data, out)
     if target in ("all", "figure3"):
         figure3(data, out)
-    print("Saved", "Tables 1-5 and Figure 3" if target == "all" else target, "to", out)

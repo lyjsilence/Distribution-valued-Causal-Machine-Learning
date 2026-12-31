@@ -31,7 +31,7 @@ Run commands from the repository root. Training and oracle calculations use CUDA
 python replicate.py --mode generate
 ```
 
-The simulation uses 100 independent replications, each with 50,000 individuals, 10 covariates and 100 repeated outcome observations per individual.
+The simulation uses 100 independent replications, each with 50,000 individuals, 10 covariates and 100 repeated outcome observations per individual. Use the same `--reps` value in all three commands. The `generate` and `run` commands replace their respective output files.
 
 ## 2. Run the experiment
 
@@ -39,11 +39,11 @@ The simulation uses 100 independent replications, each with 50,000 individuals, 
 python replicate.py --mode run
 ```
 
-This command reads the generated samples, fits the nuisance estimators, computes oracle distributions and saves replication results under `outputs/simulation/amise/`.
+This command reads the generated samples, fits the nuisance estimators, computes oracle distributions and writes the inputs for the tables and figure to `outputs/simulation/amise/`.
 
 The five outcome estimators are LFR, AFR, SPLINE, PSR and NFR. The six propensity estimators are Linear Gaussian, Spline Gaussian, CKDE, CL-MultiGPS, XGB-GPS and CNF.
 
-All 30 combinations use the same dose-specific AMISE bandwidths for Dist-DML. The code reuses cached nuisance estimates when available.
+All 30 combinations use the same dose-specific AMISE bandwidths for Dist-DML. The three scenarios in Table 4 share the same fitted CNF densities within each replication.
 
 ## 3. Aggregate results
 
@@ -51,7 +51,7 @@ All 30 combinations use the same dose-specific AMISE bandwidths for Dist-DML. Th
 python replicate.py --mode aggregate
 ```
 
-The command reads saved replication results and writes the following files to `outputs/paper/`. It does not train models.
+To produce the tables and figure from completed replications without refitting, use `aggregate`. It writes the following files to `outputs/paper/`.
 
 | Paper output | Files | Contents |
 | --- | --- | --- |

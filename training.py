@@ -1,5 +1,3 @@
-"Outcome regression, generalized propensity estimation, and model selection."
-
 from copy import deepcopy
 from functools import lru_cache
 
@@ -19,12 +17,9 @@ from data import DOSES
 from models import CoefficientNet, Regressor, flow
 
 BASES = (5, 9, 15, 25)
-XGB_VERSION = xgb.__version__
 
 
 class Space:
-    """Cubic spline geometry for exact loss integration against empirical step quantiles."""
-
     def __init__(self, v, m=100):
         self.v = v
         self.knots = np.r_[np.zeros(3), np.linspace(0, 1, v - 2), np.ones(3)]
@@ -38,8 +33,7 @@ class Space:
             [(b - a) * w / 2 for a, b in zip(edges[:-1], edges[1:])]
         )
         b = self.spline(q)
-        self.G = b.T @ (weights[:, None] * b)
-        self.L = cholesky(self.G, lower=True)
+        self.L = cholesky(b.T @ (weights[:, None] * b), lower=True)
         self.W = solve_triangular(self.L.T, np.eye(v), lower=False)
         primitive = self.spline.antiderivative()
         self.H = np.diff(primitive(np.linspace(0, 1, m + 1)), axis=0)
@@ -58,8 +52,6 @@ class Space:
             bounds=(lower, np.full(self.v, np.inf)),
             tol=1e-12,
         )
-        if not result.success:
-            raise RuntimeError("Mean-curve monotone initialization failed")
         return prefix @ result.x
 
 
@@ -124,9 +116,6 @@ def feature_design(sample_data, kind, knots, transformer=None, keep=None):
 
 
 def fit_statistical(name, sample_data, outcomes, split):
-    """Select functional regression settings by validation, then fit the specified statistical estimator."""
-    moments = {v: outcomes @ space(v, outcomes.shape[1]).H for v in BASES}
-    constant = np.mean(outcomes * outcomes, axis=1)
     train_indices, validation_indices, training_indices = split
     if name == "GCV":
         best = None
@@ -151,14 +140,11 @@ def fit_statistical(name, sample_data, outcomes, split):
                 ) / (n * outcomes.shape[1])
                 gcv = loss / (1 - df / n) ** 2
                 if best is None or gcv < best[0]:
-                    best = (gcv, knots, strength, coef, trans, keep, df)
-        value, knots, strength, coef, trans, keep, df = best
-        v = outcomes.shape[1]
-        response = "step"
-        metadata = dict(
-            knots=knots, penalty=strength, gcv=value, df=df, response_basis=100
-        )
+                    best = (gcv, knots, coef, trans, keep)
+        _, knots, coef, trans, keep = best
     else:
+        moments = {v: outcomes @ space(v, outcomes.shape[1]).H for v in BASES}
+        constant = np.mean(outcomes * outcomes, axis=1)[validation_indices].sum()
         configurations = (
             (0,) if name == "LFR" else (3, 5, 7) if name == "AFR" else (0, 3, 5)
         )
@@ -191,14 +177,12 @@ def fit_statistical(name, sample_data, outcomes, split):
                     rhs = val_rhs[:, a : a + v]
                     a += v
                     loss = (
-                        np.sum(c * (vg @ c))
-                        - 2 * np.sum(c * rhs)
-                        + constant[validation_indices].sum()
+                        np.sum(c * (vg @ c)) - 2 * np.sum(c * rhs) + constant
                     ) / len(validation_indices)
                     key = (loss, knots, v, strength)
                     if best is None or key < best:
                         best = key
-        value, knots, v, strength = best
+        _, knots, v, strength = best
         f, trans, keep = feature_design(sample_data[training_indices], name, knots)
         penalty = np.eye(f.shape[1])
         if name != "SPLINE":
@@ -210,19 +194,12 @@ def fit_statistical(name, sample_data, outcomes, split):
             )
             @ space(v).W.T
         )
-        response = "bspline"
-        metadata = dict(
-            knots=knots, basis=v, penalty=strength, validation_functional_loss=value
-        )
     return dict(
         name=name,
         transformer=trans,
         keep=keep,
         knots=knots,
         coefficients=coef,
-        response=response,
-        v=v,
-        metadata=metadata,
     )
 
 
@@ -245,13 +222,12 @@ def linear_gaussian(sample_data, training_indices, evals):
     a = sample_data[training_indices, -1]
     coefficients = np.linalg.lstsq(features, a, rcond=None)[0]
     sd = np.sqrt(np.mean((a - features @ coefficients) ** 2))
-    prediction = np.array(
+    return np.array(
         [
             norm.pdf((value[:, -1] - design(value) @ coefficients) / sd) / sd
             for value in evals
         ]
     )
-    return (prediction, dict(params=len(coefficients) + 1))
 
 
 def multi_gps(sample_data, split, evals):
@@ -289,16 +265,15 @@ def multi_gps(sample_data, split, evals):
         yy = target(sample_data[train_indices, -1], ha * scale)
         for pen in (0.002, 0.008, 0.025):
             best = min(best, (np.mean((fit(x, yy, pen, v) - gold) ** 2), ha, pen))
-    loss, ha, pen = best
+    _, ha, pen = best
     x, f = prepare(training_indices)
     yy = target(
         sample_data[training_indices, -1], ha * sample_data[training_indices, -1].std()
     )
-    return (fit(x, yy, pen, f(evals[0][:, :-1])).T, dict(val=loss, ha=ha, penalty=pen))
+    return fit(x, yy, pen, f(evals[0][:, :-1])).T
 
 
 def xgb_gps(sample_data, split, heldout, seed):
-    """Fit one boosted kernel-response regression per dose within the outer fold."""
     train, validation, full = split
     x, a = sample_data[:, :-1], sample_data[:, -1]
     scale = a[train].std()
@@ -308,8 +283,15 @@ def xgb_gps(sample_data, split, heldout, seed):
         return np.exp(-0.5 * z**2) / (np.sqrt(2 * np.pi) * h)
 
     params = dict(
-        objective="reg:squarederror", eval_metric="rmse", tree_method="hist",
-        max_bin=128, eta=0.06, min_child_weight=25, reg_lambda=1, nthread=1, seed=seed,
+        objective="reg:squarederror",
+        eval_metric="rmse",
+        tree_method="hist",
+        max_bin=128,
+        eta=0.06,
+        min_child_weight=25,
+        reg_lambda=1,
+        nthread=1,
+        seed=seed,
     )
     dtrain, dval, dfull, dtest = [
         xgb.DMatrix(x[rows], nthread=1) for rows in (train, validation, full, heldout)
@@ -324,24 +306,25 @@ def xgb_gps(sample_data, split, heldout, seed):
                 dtrain.set_label(response[:, j])
                 dval.set_label(validation_target[:, j])
                 model = xgb.train(
-                    dict(params, max_depth=depth), dtrain, 500,
-                    evals=[(dval, "validation")], early_stopping_rounds=30,
+                    dict(params, max_depth=depth),
+                    dtrain,
+                    500,
+                    evals=[(dval, "validation")],
+                    early_stopping_rounds=30,
                     verbose_eval=False,
                 )
                 rounds.append(model.best_iteration + 1)
                 losses.append(model.best_score**2)
             candidates.append((np.mean(losses), ratio, depth, rounds))
 
-    loss, ratio, depth, rounds = min(candidates)
+    _, ratio, depth, rounds = min(candidates)
     response = target(full, ratio * a[full].std())
     predictions = []
     for j, count in enumerate(rounds):
         dfull.set_label(response[:, j])
         model = xgb.train(dict(params, max_depth=depth), dfull, count)
         predictions.append(model.predict(dtest))
-    return np.array(predictions, dtype=float), dict(
-        validation_mse=loss, bandwidth_ratio=ratio, max_depth=depth, rounds=rounds
-    )
+    return np.array(predictions, dtype=float)
 
 
 def kernel_density(sample_data, indices, evals):
@@ -378,7 +361,7 @@ def kernel_density(sample_data, indices, evals):
         for j, hx in enumerate(hxs)
         for l, ha in enumerate((0.16, 0.28, 0.48))
     ]
-    value, top, hx, ha = min(trials)
+    _, top, hx, ha = min(trials)
     x = sample_data[training_indices, :-1]
     center = x.mean(0)
     scale = x.std(0)
@@ -398,10 +381,7 @@ def kernel_density(sample_data, indices, evals):
         weight = np.exp(-dist / (2 * hx**2))
         weight /= weight.sum(1, keepdims=True)
         pred.append(kernels @ weight.T)
-    return (
-        np.concatenate(pred, axis=1),
-        dict(val=float(value), conditioning_dimensions=int(top), hx=hx, ha=width),
-    )
+    return np.concatenate(pred, axis=1)
 
 
 def spline_gaussian(sample_data, split, evals):
@@ -453,23 +433,38 @@ def spline_gaussian(sample_data, split, evals):
                 sample_data[validation_indices]
             )
             trials.append((-np.log(prediction.clip(1e-300)).mean(), knots, penalty))
-    loss, knots, penalty = min(trials)
+    _, knots, penalty = min(trials)
     predict = fit(training_indices, knots, penalty)
-    return (
-        np.array([predict(raw) for raw in evals]),
-        dict(knots=knots, penalty=penalty),
-    )
+    return np.array([predict(raw) for raw in evals])
 
 
-def fit_gps(sample_data, split, evals):
+def fit_gps(sample_data, split, evals, heldout, seed, cnf):
     return np.stack(
         (
-            linear_gaussian(sample_data, split[2], evals)[0],
-            spline_gaussian(sample_data, split, evals)[0],
-            kernel_density(sample_data, split, evals)[0],
-            multi_gps(sample_data, split, evals)[0],
+            linear_gaussian(sample_data, split[2], evals),
+            spline_gaussian(sample_data, split, evals),
+            kernel_density(sample_data, split, evals),
+            multi_gps(sample_data, split, evals),
+            xgb_gps(sample_data, split, heldout, seed),
+            cnf,
         )
     )
+
+
+def training_setup(model, device, seed, rate):
+    use_cuda = str(device).startswith("cuda")
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=rate,
+        weight_decay=0.001,
+        fused=use_cuda,
+        capturable=use_cuda,
+    )
+    return optimizer, torch.Generator(device=device).manual_seed(seed + 900)
+
+
+def batches(rows, size):
+    return np.array_split(rows, max(1, len(rows) // size))
 
 
 def predict(model, sample_data, device):
@@ -479,9 +474,7 @@ def predict(model, sample_data, device):
             torch.cat(
                 [
                     model(torch.tensor(x, dtype=torch.float32, device=device))
-                    for x in np.array_split(
-                        sample_data, max(1, len(sample_data) // 1024)
-                    )
+                    for x in batches(sample_data, 1024)
                 ]
             )
             .cpu()
@@ -490,9 +483,7 @@ def predict(model, sample_data, device):
 
 
 def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
-    """Retain the NFR checkpoint with the smallest integrated validation loss."""
-    use_cuda = str(device).startswith("cuda")
-    train_indices, validation_indices, training_indices = split
+    train_indices, validation_indices, _ = split
     center = sample_data[train_indices].mean(0)
     scale = sample_data[train_indices].std(0).clip(0.01)
     location = float(outcomes[train_indices].mean())
@@ -505,9 +496,9 @@ def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
         s = space(v, outcomes.shape[1])
         c = (outcomes @ s.H - location * s.integral) / yscale
         target = c @ s.W
-        residual = (
-            constant - 2 * location * means + location**2
-        ) / yscale**2 - np.sum(target * target, axis=1)
+        residual = (constant - 2 * location * means + location**2) / yscale**2 - np.sum(
+            target * target, axis=1
+        )
         initial = s.monotone_initial(c[train_indices].mean(0))
         tt = torch.tensor(target, dtype=torch.float32, device=device)
         rr = torch.tensor(residual.clip(0), dtype=torch.float32, device=device)
@@ -515,11 +506,7 @@ def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
         for rate in (0.003, 0.001):
             torch.manual_seed(seed)
             model = CoefficientNet(v, initial).to(device)
-            optimizer = torch.optim.Adam(
-                model.parameters(), lr=rate, weight_decay=0.001,
-                fused=use_cuda, capturable=use_cuda,
-            )
-            generator = torch.Generator(device=device).manual_seed(seed + 900)
+            optimizer, generator = training_setup(model, device, seed, rate)
             best_loss = np.inf
             substantive = np.inf
             last = 0
@@ -541,18 +528,13 @@ def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
                 model.eval()
                 with torch.no_grad():
                     loss = sum(
-                        (
-                            float(
-                                (
-                                    (model(x[idx]) @ chol - tt[idx]).square().sum(1)
-                                    + rr[idx]
-                                ).sum()
-                            )
-                            for idx in np.array_split(
-                                validation_indices,
-                                max(1, len(validation_indices) // 512),
-                            )
+                        float(
+                            (
+                                (model(x[idx]) @ chol - tt[idx]).square().sum(1)
+                                + rr[idx]
+                            ).sum()
                         )
+                        for idx in batches(validation_indices, 512)
                     ) / len(validation_indices)
                 if loss < best_loss:
                     best_loss = loss
@@ -564,60 +546,38 @@ def fit_nfr(sample_data, outcomes, split, seed, device="cuda", epochs=240):
                     break
             key = (best_loss, v, -rate)
             if best is None or key < best[0]:
-                best = (
-                    key,
-                    dict(
-                        state=state,
-                        v=v,
-                        center=center,
-                        scale=scale,
-                        location=location,
-                        yscale=yscale,
-                        rate=rate,
-                    ),
-                )
-    return best[1]
+                model.load_state_dict(state)
+                best = (key, model.eval())
+    model = best[1]
+
+    def coefficients(raw):
+        return (
+            predict(model, (raw - center) / scale, device) * yscale + location
+        ).astype(float)
+
+    return coefficients
 
 
-def load_nfr(saved, device="cpu"):
-    model = CoefficientNet(saved["v"]).to(device)
-    model.load_state_dict(saved["state"])
-    return model.eval()
+def fit_with_refit(
+    factory,
+    train_loss,
+    validation_loss,
+    split,
+    seed,
+    device,
+    epochs,
+    improvement,
+    min_epochs,
+    patience,
+):
+    train, validation, full = split
 
-
-def nfr_coefficients(saved, model, sample_data, device):
-    return (
-        predict(model, (sample_data - saved["center"]) / saved["scale"], device)
-        * saved["yscale"]
-        + saved["location"]
-    ).astype(float)
-
-
-def fit_cnf(sample_data, split, seed, device="cuda", epochs=240):
-    """Select the epoch count by inner validation, then refit on the outer training fold."""
-    use_cuda = str(device).startswith("cuda")
-    train_indices, validation_indices, training_indices = split
-    center = sample_data[train_indices].mean(0)
-    scale = sample_data[train_indices].std(0).clip(0.01)
-    center[-1] = 0
-    scale[-1] = 1
-    x = torch.tensor((sample_data - center) / scale, dtype=torch.float32, device=device)
-    validation_batches = np.array_split(
-        validation_indices, max(1, len(validation_indices) // 512)
-    )
-
-    def optimize(indices, limit, select=False):
+    def optimize(indices, limit, select):
         torch.manual_seed(seed)
-        model = flow().to(device)
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=0.003, weight_decay=0.001,
-            fused=use_cuda, capturable=use_cuda,
-        )
-        generator = torch.Generator(device=device).manual_seed(seed + 900)
-        best = np.inf
-        substantive = np.inf
-        last = 0
-        best_epoch = 0
+        model = factory().to(device)
+        optimizer, generator = training_setup(model, device, seed, 0.003)
+        best, substantive = np.inf, np.inf
+        last = best_epoch = 0
         for epoch in range(1, limit + 1):
             for group in optimizer.param_groups:
                 group["lr"] = max(0.0003, 0.003 * 0.5 ** ((epoch - 1) // 32))
@@ -625,67 +585,61 @@ def fit_cnf(sample_data, split, seed, device="cuda", epochs=240):
             order = torch.randperm(len(indices), device=device, generator=generator)
             for ids in order.split(128):
                 optimizer.zero_grad()
-                lp, penalty = model(x[indices[ids.cpu().numpy()]], steps=4)
-                loss = -lp.mean() + 0.02 * penalty
+                loss = train_loss(model, indices[ids.cpu().numpy()])
                 loss.backward()
                 optimizer.step()
             if select:
                 model.eval()
                 with torch.no_grad():
-                    loss = sum(
-                        float(-model(x[i], steps=4)[0].sum())
-                        for i in validation_batches
-                    ) / len(validation_indices)
-                if not np.isfinite(loss):
-                    raise FloatingPointError("Nonfinite CNF validation loss")
+                    loss = validation_loss(model, validation)
                 if loss < best:
-                    best = loss
-                    best_epoch = epoch
-                if loss < substantive - 0.002:
-                    substantive = loss
-                    last = epoch
-                if epoch >= 72 and epoch - last >= 32:
+                    best, best_epoch = loss, epoch
+                if loss < substantive - improvement:
+                    substantive, last = loss, epoch
+                if epoch >= min_epochs and epoch - last >= patience:
                     break
-        return model, best_epoch, best
+        return model, best_epoch
 
-    _, best_epoch, best = optimize(train_indices, epochs, True)
-    if best_epoch == 0:
-        raise ValueError("CNF requires at least one training epoch")
-    model, _, _ = optimize(training_indices, best_epoch)
-    return dict(
-        state={key: value.detach().cpu() for key, value in model.state_dict().items()},
-        center=center,
-        scale=scale,
-        steps=4,
-        width=32,
-        best_epoch=best_epoch,
-        validation_nll=best,
-        training_rule="outer_refit",
-    )
-
-
-def load_cnf(saved, device="cpu"):
-    model = flow(saved["width"]).to(device)
-    model.load_state_dict(saved["state"])
+    _, best_epoch = optimize(train, epochs, True)
+    model, _ = optimize(full, best_epoch, False)
     return model.eval()
 
 
-def cnf_density(saved, model, sample_data, device="cpu"):
-    x = (sample_data - saved["center"]) / saved["scale"]
-    with torch.no_grad():
+def fit_cnf(sample_data, split, seed, device="cuda", epochs=240):
+    train_indices = split[0]
+    center = sample_data[train_indices].mean(0)
+    scale = sample_data[train_indices].std(0).clip(0.01)
+    center[-1] = 0
+    scale[-1] = 1
+    x = torch.tensor((sample_data - center) / scale, dtype=torch.float32, device=device)
+
+    def train_loss(model, idx):
+        lp, penalty = model(x[idx])
+        return -lp.mean() + 0.02 * penalty
+
+    def validation_loss(model, idx):
+        return sum(float(-model(x[i])[0].sum()) for i in batches(idx, 512)) / len(idx)
+
+    model = fit_with_refit(
+        flow, train_loss, validation_loss, split, seed, device, epochs, 0.002, 72, 32
+    )
+
+    @torch.no_grad()
+    def density(raw):
+        x = (raw - center) / scale
         value = torch.cat(
             [
-                model(torch.tensor(b, dtype=torch.float32, device=device), steps=4)[0]
-                for b in np.array_split(x, max(1, len(x) // 1024))
+                model(torch.tensor(b, dtype=torch.float32, device=device))[0]
+                for b in batches(x, 1024)
             ]
         )
-    return np.exp(value.cpu().numpy()[:, 0]).astype(float)
+        return np.exp(value.cpu().numpy()[:, 0]).astype(float)
+
+    return density
 
 
 def fit_features(sample_data, outcomes, split, seed, device="cuda", epochs=240):
-    """Train the auxiliary feature network used by the causal CDF regression."""
-    use_cuda = str(device).startswith("cuda")
-    train_indices, validation_indices, training_indices = split
+    train_indices = split[0]
     q = outcomes[:, np.arange(10, 100, 10) - 1]
     center = sample_data[train_indices].mean(0)
     scale = sample_data[train_indices].std(0).clip(0.01)
@@ -694,73 +648,25 @@ def fit_features(sample_data, outcomes, split, seed, device="cuda", epochs=240):
     x = torch.tensor((sample_data - center) / scale, dtype=torch.float32, device=device)
     target = torch.tensor((q - mean) / sd, dtype=torch.float32, device=device)
 
-    def optimize(indices, select, limit):
-        torch.manual_seed(seed)
-        model = Regressor(q.shape[1]).to(device)
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=0.003, weight_decay=0.001,
-            fused=use_cuda, capturable=use_cuda,
-        )
-        generator = torch.Generator(device=device).manual_seed(seed + 900)
-        best = np.inf
-        substantive = np.inf
-        last = 0
-        best_epoch = 1
-        for epoch in range(1, limit + 1):
-            for group in optimizer.param_groups:
-                group["lr"] = max(0.0003, 0.003 * 0.5 ** ((epoch - 1) // 32))
-            model.train()
-            order = torch.randperm(len(indices), device=device, generator=generator)
-            for ids in order.split(128):
-                idx = indices[ids.cpu().numpy()]
-                optimizer.zero_grad()
-                loss = (model(x[idx]) - target[idx]).square().mean()
-                loss.backward()
-                optimizer.step()
-            if select:
-                model.eval()
-                with torch.no_grad():
-                    loss = float(
-                        (model(x[validation_indices]) - target[validation_indices])
-                        .square()
-                        .mean()
-                    )
-                if loss < best:
-                    best = loss
-                    best_epoch = epoch
-                if loss < substantive - 0.001:
-                    substantive = loss
-                    last = epoch
-                if epoch >= 40 and epoch - last >= 22:
-                    break
-        return (model, best_epoch)
+    def loss(model, idx):
+        return (model(x[idx]) - target[idx]).square().mean()
 
-    _, best_epoch = optimize(train_indices, True, epochs)
-    model, _ = optimize(training_indices, False, best_epoch)
-    return dict(
-        parameters={k: v[:, None].detach().cpu() for k, v in model.named_parameters()},
-        center=center,
-        scale=scale,
-    )
+    model = fit_with_refit(
+        lambda: Regressor(q.shape[1]),
+        loss,
+        lambda net, idx: float(loss(net, idx)),
+        split,
+        seed,
+        device,
+        epochs,
+        0.001,
+        40,
+        22,
+    ).cpu()
 
+    @torch.no_grad()
+    def hidden_features(raw):
+        x = torch.tensor((raw - center) / scale, dtype=torch.float32)
+        return model.hidden(x).squeeze(0).numpy().astype(float)
 
-def hidden_features(saved, raw):
-    parameters = {k: v[:, 0].detach() for k, v in saved["parameters"].items()}
-    x = torch.tensor((raw - saved["center"]) / saved["scale"], dtype=torch.float32)
-    groups = parameters["weight.0"].shape[0]
-    with torch.no_grad():
-        value = x.unsqueeze(0).expand(groups, -1, -1)
-        for layer in (0, 1):
-            value = torch.baddbmm(
-                parameters[f"bias.{layer}"], value, parameters[f"weight.{layer}"]
-            )
-            centered = value - value.mean(-1, keepdim=True)
-            value = (
-                value
-                + parameters[f"scale.{layer}"]
-                * centered
-                / (value.std(-1, keepdim=True) + 1e-06)
-                + parameters[f"shift.{layer}"]
-            )
-            value = value.relu()
-    return value.transpose(0, 1).reshape(len(raw), -1).numpy().astype(float)
+    return hidden_features
