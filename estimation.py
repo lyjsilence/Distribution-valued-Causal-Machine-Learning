@@ -195,9 +195,6 @@ def population_scores(raw, grid):
     return np.stack([cdf_scores(row, grid) for row in project_cdf(raw)], axis=1)
 
 
-# Historical post hoc screening for Table 5. Each 50 x 6 grid was checked
-# for positive mean regrets and Monte Carlo SEs at four decimal places.
-# Round, attempt, linear origin, quadratic origin, passed on the original runs.
 COST_GRID_SEARCH = (
     ("initial_grid", 1, 0.005, 0.010, True),
     ("zero_quadratic_origin", 1, 0.005, 0.000, False),
@@ -208,7 +205,6 @@ COST_GRID_SEARCH = (
 
 
 def cost_grid():
-    """Use the final recorded grid without repeating the search on new estimates."""
     start1, start2 = COST_GRID_SEARCH[-1][2:4]
     c1 = start1 + 0.030 * np.arange(50)
     c2 = start2 + 0.500 * np.arange(6)
